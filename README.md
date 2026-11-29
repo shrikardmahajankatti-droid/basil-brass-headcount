@@ -1,0 +1,241 @@
+# Basil & Brass Headcount
+
+RSVP headcount automation for **Basil & Brass**, an events agency in Pune.
+
+An event host uploads one Excel file (sheets **Guests** and **Event**). The system:
+
+1. emails every guest asking **are you coming, are you bringing anyone, any dietary requirements**;
+2. reads their free-text replies (rules first, Gemini for ambiguous ones);
+3. sends reminders and one clarification when a reply is unclear;
+4. enforces venue capacity **including plus-ones**, seating VIPs first, with a waitlist;
+5. escalates silent VIPs to the host;
+6. sends the host exactly one **Final headcount** email with a dietary summary when the RSVP window closes.
+
+It only ever emails guests and the host (never the caterer). A bad file gets one error email to the host and
+nothing goes to guests.
+
+**Live:** __LIVE_URL__  (no login; every page and endpoint is public)
+**Repo:** __REPO_URL__
+
+---
+
+## Demo mode (the only mode)
+
+The logic is real; exactly two things are swapped so the whole lifecycle fits in a demo:
+
+| Real world | Demo mode |
+|---|---|
+| Wall-clock hours/days | **Virtual clock** in minutes since upload. `virtualNow = min(W, max(manualOffset, floor((now − createdAt)/1000 × speed/60)))`. Default speed `DEMO_SPEED=60` → 1 virtual minute per real second. "+5 min" and "Jump to close" move it forward. |
+| SMTP / mail provider | **Outbox**: every "sent" email is stored with to, subject, body and virtual minute, shown in the UI and returned by the API. Guest replies come in through `POST /api/events/{runId}/replies` or the UI form. |
+
+State is never mutated in place: each request replays `simulate(roster, replies, virtualNow)`, a pure
+deterministic function. Only `{ runId, roster, replies, createdAt, speed, manualOffset }` is stored, so closing is
+idempotent and the final email can only ever be produced once.
+
+---
+
+## How graders can test
+
+Replace `$URL` with the live URL. Fixtures are in [`fixtures/`](fixtures) (`sample.xlsx`, `invalid/*`).
+
+**Health**
+```bash
+curl -s $URL/api/health
+```
+
+**One-shot simulation (stateless): upload + replies → straight to close**
+```bash
+curl -s -X POST $URL/api/simulate \
+  -F file=@fixtures/sample.xlsx \
+  -F 'replies=[{"guest_id":"G001","text":"Yes, will bring my wife, she'\''s vegan","at_minute":2},{"guest_id":"G002","text":"Sorry, can'\''t make it","at_minute":3},{"guest_id":"G003","text":"maybe, let me check","at_minute":4},{"guest_id":"G005","text":"please stop emailing me","at_minute":5},{"guest_id":"G006","text":"count me in +1","at_minute":6},{"guest_id":"G007","text":"yes, jain food please","at_minute":7},{"guest_id":"G008","text":"maybe","at_minute":9},{"guest_id":"G008","text":"hmm not sure","at_minute":12},{"guest_id":"G003","text":"yes coming, vegetarian","at_minute":20}]'
+```
+Returns `{ ok, eventId, status:"closed", guests, outbox, finalReport, replies }`. JSON works too:
+`curl -s -X POST $URL/api/simulate -H 'content-type: application/json' -d '{"guests":[...],"event":{...},"replies":[...]}'`
+(`replies` may use `"from":"guest@email"` instead of `guest_id`; `at_minute` defaults to 0.)
+
+**Invalid file → 422, zero guest emails, one Input error email to the host**
+```bash
+curl -s -X POST $URL/api/simulate -F file=@fixtures/invalid/duplicate-email.xlsx
+curl -s -X POST $URL/api/events  -F file=@fixtures/invalid/not-xlsx.csv
+```
+
+**Stateful flow**
+```bash
+RUN=$(curl -s -X POST "$URL/api/events?speed=0" -F file=@fixtures/sample.xlsx | sed -E 's/.*"runId":"([^"]+)".*/\1/')
+curl -s -X POST $URL/api/events/$RUN/replies -H 'content-type: application/json' \
+  -d '{"guest_id":"G001","text":"Yes, will bring my wife, she is vegan"}'
+curl -s -X POST $URL/api/events/$RUN/replies -H 'content-type: application/json' \
+  -d '{"from":"diya.sharma@example.com","text":"Sorry, cannot make it"}'
+curl -s -X POST $URL/api/events/$RUN/advance -H 'content-type: application/json' -d '{"minutes":15}'
+curl -s -X POST $URL/api/events/$RUN/advance -H 'content-type: application/json' -d '{"to":"close"}'
+curl -s $URL/api/events/$RUN            # state: guests, outbox, finalReport
+curl -s $URL/api/events/$RUN/final.txt  # final headcount as text/plain
+curl -s $URL/api/events/EV-01           # eventId alias → latest run
+```
+`?speed=0` freezes real time so only `/advance` moves the clock; omit it for the default live clock.
+
+### API reference
+
+| Method & path | Body | Response |
+|---|---|---|
+| `POST /api/events[?speed=]` | multipart `file` (.xlsx) **or** JSON `{guests:[...], event:{...}}` | `201 {ok, runId, eventId, virtualNow, outbox}` / `422 {ok:false, errors[], outbox[]}` |
+| `POST /api/events/{runId}/replies` | `{guest_id? , from?, text, at_minute?}` | `{ok, parsed, outbox_delta, outcome, ignored}`; 404 unknown guest; 400 `at_minute` in the past |
+| `POST /api/events/{runId}/advance` | `{minutes}` or `{to:"close"}` | state + `outbox_delta` |
+| `GET /api/events/{runId or eventId}` | | `{status, virtualNow, guests:[{id,status,party,dietary,emailsSent}], outbox, finalReport}` |
+| `GET /api/events/{runId}/final.txt` | | `text/plain` final headcount; 404 JSON before close |
+| `POST /api/simulate` | multipart `file` + optional `replies` (JSON string), or JSON | `{ok, outbox, finalReport, guests}` / 422 |
+| `GET /api/health` · `/api/template` · `/api/sample` | | `{ok:true}` · template .xlsx · demo .xlsx |
+
+Every error is JSON `{ ok:false, error | errors }` with a 4xx status. No endpoint returns a 500.
+
+---
+
+## Input format
+
+One `.xlsx` per event. Sheet names and headers are matched case-insensitively, trimmed, with spaces = underscores.
+Blank rows are ignored. Hyperlink, rich-text and formula cells are read as text; `mailto:` is stripped.
+
+**Guests**: `guest_id`, `name`, `email`, `vip` (Yes/No/Y/N/True/False/1/0, any case; blank = No)
+**Event** (first data row): `event_id`, `event_name`, `venue_capacity`, `host_email`, `reminder_gap_minutes`, `rsvp_window_minutes` (≤ 120)
+
+All problems are collected (not just the first): missing/unreadable/non-xlsx file, missing sheet, missing column,
+empty guest list, missing/duplicate `guest_id`, missing/invalid/duplicate email, no Event data row, missing
+`event_id`, missing/invalid `host_email`, non-positive-integer capacity/gap/window, window above 120, invalid `vip`.
+The host gets one email listing each as `- <problem> (row N)`.
+
+## Exact string contract
+
+All in [`lib/strings.ts`](lib/strings.ts), tested by exact match. Prefix `[<event_id>] ` (or `[NO-EVENT-ID] `).
+
+| Email | Subject |
+|---|---|
+| Invite | `[EV-01] RSVP: <event_name>` |
+| Reminder | `[EV-01] Reminder <n>: RSVP for <event_name>` (n = 1, 2) |
+| Clarification | `[EV-01] Quick clarification: <event_name>` |
+| Seat confirmed | `[EV-01] Confirmed: <event_name>` |
+| Waitlist | `[EV-01] Waitlisted: <event_name>` (body contains `You are on the waitlist`) |
+| VIP escalation | `[EV-01] ESCALATION [G004]` (to host, one per VIP) |
+| Final report | `[EV-01] Final headcount` (exactly one, to host) |
+| Input error | `[EV-01] Input error: guest list not processed` (to host) |
+
+Final headcount body for the sample (golden, tested byte-for-byte):
+```
+G001 | ATTENDING | 2
+G002 | DECLINED | 0
+G003 | WAITLISTED | 0
+G004 | NO_REPLY | 0
+G005 | DECLINED | 0
+G006 | ATTENDING | 2
+G007 | ATTENDING | 1
+G008 | DECLINED | 0
+G009 | NO_REPLY | 0
+
+Total headcount: 5
+Dietary requirements:
+jain: 1
+vegan: 1
+Escalated VIPs (not counted): G004
+```
+Each guest line matches `/^G\d+ \| (ATTENDING|DECLINED|WAITLISTED|NO_REPLY) \| \d+$/`.
+
+## Rules
+
+- **t = 0**: one invite per guest.
+- **Reminders** at G and 2G, only while t < W, only for guests who have never replied. Max 2.
+- **declined**: final, never emailed again (no acknowledgement, no seat email).
+- **stop** ("unsubscribe", "stop emailing", "leave me alone", "remove me", "don't contact"): final, never emailed again, reported as DECLINED. Stop wins over everything.
+- **maybe / unclear**: first time → exactly one clarification, straight away. A second maybe/unclear, or no answer by W → DECLINED.
+- **attending**: records plus-ones, dietary and the reply minute. A later reply updates plus-ones and dietary.
+- **Close at W**: seat VIPs first, then everyone else, each in reply order (ties by input order). A party is seated only if the whole party fits; otherwise it is WAITLISTED and the next party is tried. Then Confirmed / Waitlisted emails, then one ESCALATION per silent VIP, then the single Final headcount. Nothing is confirmed before close, so a late VIP can never bump someone already confirmed.
+- **Replies after W** are logged as late and ignored. Unknown guests → 404.
+- The outbox writer throws if a recipient is not a guest or the host.
+
+**Reply understanding**: [`lib/parse/rules.ts`](lib/parse/rules.ts) handles intent, plus-ones ("my wife" = 1, "+2",
+"two guests", "with my husband and 2 kids" = 3, "just me" = 0) and dietary labels (vegetarian, vegan, jain,
+gluten-free, halal, nut allergy, dairy-free, eggetarian, kosher; "non-veg" is not vegetarian). When the rules find
+mixed or no signals, Gemini (`GEMINI_MODEL`, JSON schema output, 5 s timeout, zod-validated) is asked. Any Gemini
+error, timeout, bad JSON or missing key falls back to the rules' best guess. `PARSER=rules` forces rules only.
+
+## Assumptions (decisions where the brief was ambiguous)
+
+1. **Sample capacity is 5, not 6.** With the brief's sample replies the attending parties total exactly 6
+   (G001 2 + G003 1 + G006 2 + G007 1), so capacity 6 cannot "force a waitlist". Capacity 5 does, and reproduces the
+   brief's own example line `G003 | WAITLISTED | 0` (G003's "yes" arrives last).
+2. Same-minute order: invites/reminders first, then replies, then close. A reply at minute 15 still sees the
+   minute-15 reminder already sent, so the outbox is append-only as the clock moves.
+3. A reply posted after close (or with `at_minute` > W) is stored as **late** and ignored (200, `"ignored":"late"`);
+   `at_minute` earlier than the current virtual minute is rejected with 400.
+4. A second maybe/unclear is a final DECLINED; later replies from that guest are ignored.
+5. A maybe/unclear from a guest who had said yes (and has not had a clarification) triggers the one clarification
+   and removes the provisional yes until they confirm again.
+6. Dietary counts are per ATTENDING party: a label mentioned in a party's reply counts once.
+7. Errors not tied to a sheet row (missing sheet, unreadable file) are reported as `(row 0)`; header problems as
+   `(row 1)`; data rows use their Excel row number. JSON input uses index + 2, as if it were a sheet.
+8. Required Guests columns are `guest_id`, `name`, `email`; `vip` is optional (missing column = No).
+9. `/api/simulate` replies default to `at_minute: 0` and are processed in the order given.
+10. `?speed=` accepts 0–6000 virtual minutes per real minute; 0 freezes the live clock (buttons/`advance` only).
+11. Unexpected failures are returned as JSON 400 rather than 500.
+
+## Architecture
+
+```
+                 ┌──────────────────────── app/page.tsx (UI, polls GET every 1s) ─────────────────────┐
+                 │ upload · Load sample · Run demo script · +5 min · Jump to close · reply form       │
+                 └───────────────┬──────────────────────────────────────────────────────────────────┘
+                                 │ fetch (JSON / multipart)
+  app/api/*/route.ts  ──handle()──►  lib/service.ts  ──► lib/store.ts (Upstash Redis | in-memory Map)
+  (Node runtime, force-dynamic,         │   stores only {runId, roster, replies, createdAt, speed, manualOffset}
+   every error → JSON 4xx)              │
+                                        ├─► lib/roster.ts   xlsx/JSON → validated Roster | all errors
+                                        ├─► lib/parse/      rules.ts → (low confidence) gemini.ts → fallback
+                                        ├─► lib/clock.ts    virtualNow()
+                                        └─► lib/engine.ts   simulate(roster, replies, t)  ← pure, deterministic
+                                                 ├─► lib/outbox.ts   append-only, recipient guard
+                                                 ├─► lib/strings.ts  exact subjects & bodies
+                                                 └─► lib/report.ts   final headcount text
+```
+
+## Run locally
+
+```bash
+npm install
+cp .env.example .env.local      # optional: GEMINI_API_KEY, KV_* (blank = in-memory store, rules parser)
+npm run dev                      # http://localhost:3000
+npm test                         # 190 vitest tests, no network, PARSER=rules
+npm run build && npm start       # production build
+BASE_URL=http://localhost:3000 npm run test:e2e   # Playwright UI checks (needs a running server)
+npm run smoke -- http://localhost:3000            # end-to-end smoke (also run against production)
+npm run fixtures                 # regenerate fixtures/*.xlsx
+```
+
+Tests cover: every subject and the golden report (exact match); rules 1–13 from the brief; a 40+ phrase parser table;
+Gemini failure modes (throw, timeout, bad JSON, wrong shape, unconfigured); a fast-check property test (200 runs)
+that total headcount never exceeds capacity; every invalid fixture through the real route handlers; and the full
+stateful flow.
+
+Environment variables: see [`.env.example`](.env.example) (`GEMINI_API_KEY`, `GEMINI_MODEL`, `DEMO_SPEED`, `PARSER`,
+`KV_REST_API_URL`/`KV_REST_API_TOKEN` or `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN`).
+
+---
+
+## 2-minute demo video script (record in your own voice)
+
+| Time | On screen | Say (roughly) |
+|---|---|---|
+| 0:00–0:15 | Open the live URL in an incognito window. | "This is Basil & Brass Headcount, live on Vercel with no login. A host uploads one Excel file and the system runs the whole RSVP process. In demo mode the clock is compressed and emails go to this on-screen outbox, but the logic is the real logic." |
+| 0:15–0:30 | Set speed to "1 virtual min / second", click **Run demo script**. Point at the outbox. | "I'm loading the sample event: nine guests, capacity five, a 45-minute RSVP window. At minute zero every guest gets exactly one invite asking: coming, bringing anyone, dietary needs." |
+| 0:30–1:00 | Watch the demo log and guest table update. | "Replies are arriving as free text. Aarav, a VIP, says yes with his wife who's vegan: party of two. Diya declines, so she's never emailed again. Kabir says 'maybe', and gets exactly one clarification email. Rohan says 'stop emailing me': final, counted as declined. Ishita is '+1', Vihaan wants Jain food, Meera says maybe twice, so she's out. Kabir comes back with a clear yes." |
+| 1:00–1:10 | Point at the reminders at minute 15 and 30. | "Ananya, a VIP, and Arjun never reply, so they get reminders at 15 and 30 minutes. Never a third." |
+| 1:10–1:35 | Click **Jump to close**. Scroll the outbox to the end; show the final report panel. | "At close, seats are allocated: VIPs first, then reply order, whole parties only. That's five seats. Kabir replied last, so he's waitlisted and gets 'You are on the waitlist'. Ananya is a silent VIP, so the host gets an escalation email, and then exactly one Final headcount: total five, Jain one, vegan one, G004 escalated." |
+| 1:35–1:55 | Upload `fixtures/invalid/duplicate-email.xlsx` (or `missing-event-id.xlsx`). | "Bad input: this file has a duplicate email. Nothing goes to guests. The host gets one Input error email listing every problem with its row number, and the API returns a 422." |
+| 1:55–2:00 | Show the README "How graders can test". | "Everything is also scriptable through the public JSON API. Thanks!" |
+
+---
+
+## How this was built
+
+Spec-first (see [`SPEC.md`](SPEC.md)), in five test-gated phases (P1 strings/roster/parser, P2 engine, P3 API,
+P4 UI, P5 review and deploy), each test written before its code. The spec-driven-development skill was loaded; the
+practices of test-driven-development, incremental-implementation, api-and-interface-design, frontend-ui-engineering,
+security-and-hardening, code-review-and-quality (an independent reviewer pass) and shipping-and-launch were followed.
+No TTS or auto-narration is used for the demo video.
