@@ -2,23 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SAMPLE_REPLIES } from "@/lib/sample-data";
-import type { Email, GuestView, ParsedReply, ReplyLogEntry } from "@/lib/types";
-
-interface EventState {
-  ok: boolean;
-  runId: string;
-  eventId: string;
-  status: "open" | "closed" | "invalid";
-  virtualNow: number;
-  window?: number;
-  speed?: number;
-  event?: { event_name: string; venue_capacity: number; host_email: string; reminder_gap_minutes: number };
-  guests: GuestView[];
-  outbox: Email[];
-  finalReport: string | null;
-  replies?: ReplyLogEntry[];
-  errors?: string[];
-}
+import type { Email, ParsedReply } from "@/lib/types";
+import { ruleChecks, summarise, type CheckResult, type EventState } from "@/app/_dashboard/checks";
 
 interface ReplyResult {
   ok: boolean;
@@ -49,7 +34,7 @@ function formatOutbox(outbox: Email[]): string {
 
 const STATUS_STYLE: Record<string, string> = {
   ATTENDING: "bg-emerald-100 text-emerald-900",
-  YES: "bg-emerald-50 text-emerald-800",
+  YES: "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200",
   WAITLISTED: "bg-amber-100 text-amber-900",
   CLARIFYING: "bg-sky-100 text-sky-900",
   UNRESOLVED: "bg-stone-200 text-stone-700",
@@ -58,6 +43,26 @@ const STATUS_STYLE: Record<string, string> = {
   NO_REPLY: "bg-rose-100 text-rose-900",
   INVITED: "bg-white text-stone-600 ring-1 ring-stone-300",
 };
+
+const RESULT_STYLE: Record<CheckResult, { badge: string; label: string; icon: string }> = {
+  pass: { badge: "bg-emerald-600 text-white", label: "PASS", icon: "✓" },
+  fail: { badge: "bg-rose-600 text-white", label: "FAIL", icon: "✕" },
+  pending: { badge: "bg-stone-200 text-stone-600", label: "WAITING", icon: "…" },
+};
+
+const card = "rounded-xl border border-stone-200 bg-white shadow-sm";
+const sectionTitle = "text-sm font-semibold uppercase tracking-wide text-stone-500";
+
+function StatCard(props: { label: string; value: React.ReactNode; sub: React.ReactNode; tone: string; testId: string }) {
+  return (
+    <div data-testid={props.testId} className={`${card} relative overflow-hidden p-4`}>
+      <div className={`absolute inset-x-0 top-0 h-1 ${props.tone}`} aria-hidden />
+      <div className="text-xs font-medium uppercase tracking-wide text-stone-500">{props.label}</div>
+      <div className="mt-1 text-3xl font-semibold tabular-nums text-stone-900">{props.value}</div>
+      <div className="mt-1 text-xs text-stone-500">{props.sub}</div>
+    </div>
+  );
+}
 
 export default function Home() {
   const [runId, setRunId] = useState<string | null>(null);
@@ -223,293 +228,398 @@ export default function Home() {
   const W = state?.window ?? 0;
   const valid = state && state.status !== "invalid";
   const shownErrors = errors.length > 0 ? errors : state?.status === "invalid" ? state.errors ?? [] : [];
+  const summary = valid ? summarise(state) : null;
+  const checks = state ? ruleChecks(state) : [];
+  const passed = checks.filter((c) => c.result === "pass").length;
+  const failed = checks.filter((c) => c.result === "fail").length;
+  const waiting = checks.filter((c) => c.result === "pending").length;
+  const overCap = summary ? summary.headcount > summary.capacity : false;
 
   return (
-    <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-      <header className="mb-6 flex flex-wrap items-end justify-between gap-3 border-b border-stone-300 pb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">
-            Basil <span className="text-[#a07a3c]">&amp;</span> Brass Headcount
-          </h1>
-          <p className="mt-1 max-w-2xl text-sm text-stone-600">
-            Upload one event&apos;s guest list (.xlsx with <b>Guests</b> and <b>Event</b> sheets). Demo mode: the RSVP
-            logic is real, but time runs on a compressed virtual clock and every email lands in the outbox below
-            instead of a mail server.
-          </p>
+    <div className="min-h-screen">
+      <header className="border-b border-stone-200 bg-white">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6">
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight">
+              Basil <span className="text-[#a07a3c]">&amp;</span> Brass Headcount
+            </h1>
+            <p className="text-xs text-stone-500">RSVP dashboard · demo mode: virtual clock, in-app outbox, real RSVP logic</p>
+          </div>
+          <nav className="flex gap-2 text-sm">
+            <a className="rounded-md border border-stone-300 px-3 py-1.5 text-stone-700 hover:bg-stone-50" href="/api/template">Template .xlsx</a>
+            <a className="rounded-md border border-stone-300 px-3 py-1.5 text-stone-700 hover:bg-stone-50" href="/api/sample">Sample .xlsx</a>
+          </nav>
         </div>
-        <nav className="flex gap-3 text-sm">
-          <a className="text-[#3f6e4a] underline" href="/api/template">Download template</a>
-          <a className="text-[#3f6e4a] underline" href="/api/sample">Download sample</a>
-        </nav>
       </header>
 
-      {/* Upload */}
-      <section className="mb-6 rounded-lg border border-stone-300 bg-white p-4" aria-labelledby="upload-h">
-        <h2 id="upload-h" className="mb-3 font-medium">1. Upload guest list</h2>
-        <div className="flex flex-wrap items-center gap-3">
-          <label className="text-sm" htmlFor="file">Excel file</label>
-          <input
-            ref={fileRef}
-            id="file"
-            name="file"
-            type="file"
-            accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            data-testid="upload"
-            disabled={busy}
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void upload(f, f.name);
-            }}
-            className="text-sm file:mr-3 file:rounded file:border-0 file:bg-[#3f6e4a] file:px-3 file:py-1.5 file:text-white"
-          />
-          <label className="flex items-center gap-2 text-sm">
-            Clock speed
-            <select
-              data-testid="speed"
-              value={speed}
-              onChange={(e) => setSpeed(Number(e.target.value))}
-              className="rounded border border-stone-300 px-2 py-1"
-            >
-              {SPEEDS.map((s) => (
-                <option key={s.value} value={s.value}>{s.label}</option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            data-testid="load-sample"
-            disabled={busy || demoRunning}
-            onClick={() => void loadSample()}
-            className="rounded border border-[#3f6e4a] px-3 py-1.5 text-sm text-[#3f6e4a] hover:bg-emerald-50 disabled:opacity-50"
-          >
-            Load sample event
-          </button>
-          <button
-            type="button"
-            data-testid="run-demo"
-            disabled={busy || demoRunning}
-            onClick={() => void runDemo()}
-            className="rounded bg-[#a07a3c] px-3 py-1.5 text-sm font-medium text-white hover:bg-[#8a6831] disabled:opacity-50"
-          >
-            {demoRunning ? "Demo running…" : "Run demo script"}
-          </button>
-          {busy && <span className="text-sm text-stone-500">Uploading…</span>}
-        </div>
-
-        {shownErrors.length > 0 && (
-          <div role="alert" className="mt-4 rounded border border-rose-300 bg-rose-50 p-3">
-            <p className="font-medium text-rose-900">
-              Guest list not processed. No emails were sent to guests. Fix these and upload again:
-            </p>
-            <ul data-testid="errors" className="mt-2 list-disc pl-5 text-sm text-rose-900">
-              {shownErrors.map((e, i) => (
-                <li key={i}>{e}</li>
-              ))}
-            </ul>
+      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+        {/* Controls */}
+        <section className={`${card} p-4`} aria-labelledby="upload-h">
+          <h2 id="upload-h" className={`${sectionTitle} mb-3`}>Upload guest list</h2>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="sr-only" htmlFor="file">Excel file</label>
+            <input
+              ref={fileRef}
+              id="file"
+              name="file"
+              type="file"
+              accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              data-testid="upload"
+              disabled={busy}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void upload(f, f.name);
+              }}
+              className="text-sm text-stone-600 file:mr-3 file:rounded-md file:border-0 file:bg-[#3f6e4a] file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-white hover:file:bg-[#335a3c]"
+            />
+            <label className="flex items-center gap-2 text-sm text-stone-600">
+              Clock
+              <select
+                data-testid="speed"
+                value={speed}
+                onChange={(e) => setSpeed(Number(e.target.value))}
+                className="rounded-md border border-stone-300 bg-white px-2 py-1.5 text-sm"
+              >
+                {SPEEDS.map((s) => (
+                  <option key={s.value} value={s.value}>{s.label}</option>
+                ))}
+              </select>
+            </label>
+            <div className="ml-auto flex gap-2">
+              <button
+                type="button"
+                data-testid="load-sample"
+                disabled={busy || demoRunning}
+                onClick={() => void loadSample()}
+                className="rounded-md border border-[#3f6e4a] px-3 py-1.5 text-sm font-medium text-[#3f6e4a] hover:bg-emerald-50 disabled:opacity-50"
+              >
+                Load sample event
+              </button>
+              <button
+                type="button"
+                data-testid="run-demo"
+                disabled={busy || demoRunning}
+                onClick={() => void runDemo()}
+                className="rounded-md bg-[#a07a3c] px-3 py-1.5 text-sm font-medium text-white hover:bg-[#8a6831] disabled:opacity-50"
+              >
+                {demoRunning ? "Demo running…" : "Run demo script"}
+              </button>
+            </div>
+            {busy && <span className="text-sm text-stone-500">Uploading…</span>}
           </div>
+
+          {shownErrors.length > 0 && (
+            <div role="alert" className="mt-4 rounded-lg border border-rose-300 bg-rose-50 p-3">
+              <p className="font-medium text-rose-900">
+                Guest list not processed. No emails were sent to guests. Fix these and upload again:
+              </p>
+              <ul data-testid="errors" className="mt-2 list-disc pl-5 text-sm text-rose-900">
+                {shownErrors.map((e, i) => (
+                  <li key={i}>{e}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {demoLog.length > 0 && (
+            <ol data-testid="demo-log" className="mt-4 space-y-0.5 rounded-lg bg-stone-50 p-3 font-mono text-xs text-stone-700">
+              {demoLog.map((l, i) => (
+                <li key={i}>{l}</li>
+              ))}
+            </ol>
+          )}
+        </section>
+
+        {!state && (
+          <section className={`${card} p-10 text-center`}>
+            <p className="text-lg font-medium text-stone-800">No event loaded</p>
+            <p className="mt-1 text-sm text-stone-500">
+              Upload an .xlsx with <b>Guests</b> and <b>Event</b> sheets, load the sample event, or run the demo script.
+            </p>
+          </section>
         )}
 
-        {demoLog.length > 0 && (
-          <ol data-testid="demo-log" className="mt-4 space-y-0.5 rounded bg-stone-50 p-3 font-mono text-xs text-stone-700">
-            {demoLog.map((l, i) => (
-              <li key={i}>{l}</li>
-            ))}
-          </ol>
-        )}
-      </section>
-
-      {state && (
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-          <div className="space-y-6">
+        {state && (
+          <>
+            {/* Event bar + clock */}
             {valid && (
-              <>
-                {/* Clock */}
-                <section data-testid="clock" className="rounded-lg border border-stone-300 bg-white p-4">
-                  <div className="flex flex-wrap items-center gap-4">
-                    <div>
-                      <div className="text-xs uppercase tracking-wide text-stone-500">
-                        {state.eventId} · {state.event?.event_name}
-                      </div>
-                      <div className="text-xl font-semibold tabular-nums">
-                        Minute <span data-testid="virtual-now">{state.virtualNow}</span> / {W}
-                      </div>
-                      <div className="text-xs text-stone-500">
-                        Speed {state.speed === 0 ? "manual" : `${state.speed} virtual min per real min`} · capacity{" "}
-                        {state.event?.venue_capacity} · reminders every {state.event?.reminder_gap_minutes} min
-                      </div>
+              <section data-testid="clock" className={`${card} p-4`}>
+                <div className="flex flex-wrap items-center gap-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="rounded bg-stone-100 px-2 py-0.5 font-mono text-xs text-stone-600">{state.eventId}</span>
+                      <span
+                        data-testid="event-status"
+                        className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${state.status === "closed" ? "bg-stone-800 text-white" : "bg-emerald-100 text-emerald-900"}`}
+                      >
+                        {state.status === "closed" ? "CLOSED" : "OPEN"}
+                      </span>
                     </div>
-                    <span
-                      data-testid="event-status"
-                      className={`rounded-full px-3 py-1 text-xs font-semibold ${state.status === "closed" ? "bg-stone-800 text-white" : "bg-emerald-100 text-emerald-900"}`}
-                    >
-                      {state.status === "closed" ? "CLOSED" : "OPEN"}
-                    </span>
-                    <div className="ml-auto flex gap-2">
-                      <button
-                        type="button"
-                        data-testid="advance-5"
-                        disabled={state.status !== "open"}
-                        onClick={() => void advance({ minutes: 5 })}
-                        className="rounded border border-stone-400 px-3 py-1.5 text-sm hover:bg-stone-100 disabled:opacity-40"
-                      >
-                        +5 min
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="jump-close"
-                        disabled={state.status !== "open"}
-                        onClick={() => {
-                          demoCancel.current = true;
-                          void advance({ to: "close" });
-                        }}
-                        className="rounded bg-stone-800 px-3 py-1.5 text-sm text-white hover:bg-stone-700 disabled:opacity-40"
-                      >
-                        Jump to close
-                      </button>
+                    <div className="mt-1 truncate text-lg font-semibold text-stone-900">{state.event?.event_name}</div>
+                    <div className="text-xs text-stone-500">
+                      Speed {state.speed === 0 ? "manual" : `${state.speed} virtual min per real min`} · reminders every{" "}
+                      {state.event?.reminder_gap_minutes} min · host {state.event?.host_email}
                     </div>
                   </div>
-                  <div className="mt-3 h-2 overflow-hidden rounded bg-stone-200" aria-hidden>
-                    <div className="h-full bg-[#3f6e4a] transition-all" style={{ width: `${W ? (state.virtualNow / W) * 100 : 0}%` }} />
-                  </div>
-                </section>
-
-                {/* Guests */}
-                <section className="rounded-lg border border-stone-300 bg-white p-4">
-                  <h2 className="mb-3 font-medium">Guests</h2>
-                  <div className="overflow-x-auto">
-                    <table data-testid="guests" className="w-full text-left text-sm">
-                      <thead className="text-xs uppercase text-stone-500">
-                        <tr>
-                          <th className="py-1 pr-3">ID</th>
-                          <th className="py-1 pr-3">Name</th>
-                          <th className="py-1 pr-3">VIP</th>
-                          <th className="py-1 pr-3">Status</th>
-                          <th className="py-1 pr-3">Party</th>
-                          <th className="py-1 pr-3">Dietary</th>
-                          <th className="py-1">Emails</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {state.guests.map((g) => (
-                          <tr key={g.id} data-testid={`guest-${g.id}`} className="border-t border-stone-100">
-                            <td className="py-1.5 pr-3 font-mono">{g.id}</td>
-                            <td className="py-1.5 pr-3">{g.name}</td>
-                            <td className="py-1.5 pr-3">{g.vip ? "★ VIP" : ""}</td>
-                            <td className="py-1.5 pr-3">
-                              <span className={`rounded px-2 py-0.5 text-xs font-semibold ${STATUS_STYLE[g.status] ?? ""}`}>{g.status}</span>
-                            </td>
-                            <td className="py-1.5 pr-3 tabular-nums">{g.party}</td>
-                            <td className="py-1.5 pr-3">{g.dietary.join(", ")}</td>
-                            <td className="py-1.5 tabular-nums">{g.emailsSent}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-
-                {/* Reply form */}
-                <section className="rounded-lg border border-stone-300 bg-white p-4">
-                  <h2 className="mb-3 font-medium">Simulate a guest reply</h2>
-                  <form onSubmit={(e) => void onSend(e)} className="space-y-2" data-testid="reply-form">
-                    <div className="flex flex-wrap gap-2">
-                      <label className="sr-only" htmlFor="reply-guest">Guest</label>
-                      <select
-                        id="reply-guest"
-                        data-testid="reply-guest"
-                        value={replyGuest}
-                        onChange={(e) => setReplyGuest(e.target.value)}
-                        className="rounded border border-stone-300 px-2 py-1.5 text-sm"
-                      >
-                        {state.guests.map((g) => (
-                          <option key={g.id} value={g.id}>{g.id} · {g.name}</option>
-                        ))}
-                      </select>
-                      <label className="sr-only" htmlFor="reply-text">Reply text</label>
-                      <input
-                        id="reply-text"
-                        data-testid="reply-text"
-                        value={replyText}
-                        onChange={(e) => setReplyText(e.target.value)}
-                        placeholder="e.g. Yes, coming with my wife, she's vegan"
-                        className="min-w-0 flex-1 rounded border border-stone-300 px-2 py-1.5 text-sm"
-                      />
-                      <button
-                        type="submit"
-                        data-testid="reply-send"
-                        className="rounded bg-[#3f6e4a] px-4 py-1.5 text-sm text-white hover:bg-[#335a3c]"
-                      >
-                        Send
-                      </button>
+                  <div className="ml-auto text-right">
+                    <div className="text-xs uppercase tracking-wide text-stone-500">Virtual clock</div>
+                    <div className="text-2xl font-semibold tabular-nums">
+                      Minute <span data-testid="virtual-now">{state.virtualNow}</span>
+                      <span className="text-stone-400"> / {W}</span>
                     </div>
-                  </form>
-                  {replyResult && (
-                    <div data-testid="reply-result" className="mt-3 rounded bg-stone-50 p-2 text-sm">
-                      {replyResult.ok && replyResult.parsed ? (
-                        <>
-                          <b>{replyResult.guest_id}</b>: intent <b data-testid="parsed-intent">{replyResult.parsed.intent}</b>, plus-ones{" "}
-                          <b data-testid="parsed-plus-ones">{replyResult.parsed.plus_ones}</b>
-                          {replyResult.parsed.dietary.length > 0 && <>, dietary {replyResult.parsed.dietary.join(", ")}</>}
-                          <span className="text-stone-500"> · parser: {replyResult.parser}</span>
-                          {replyResult.ignored && <span className="text-amber-700"> · ignored ({replyResult.ignored})</span>}
-                          {!!replyResult.outbox_delta?.length && (
-                            <span className="text-stone-500"> · sent: {replyResult.outbox_delta.map((e) => e.subject).join("; ")}</span>
-                          )}
-                        </>
-                      ) : (
-                        <span className="text-rose-800">{replyResult.error ?? "Reply failed"}</span>
-                      )}
-                    </div>
-                  )}
-                </section>
-              </>
-            )}
-
-            {/* Final report */}
-            <section className="rounded-lg border border-stone-300 bg-white p-4">
-              <div className="mb-2 flex items-center gap-2">
-                <h2 className="font-medium">Final headcount</h2>
-                {state.finalReport && (
-                  <div className="ml-auto flex gap-2">
+                  </div>
+                  <div className="flex gap-2">
                     <button
                       type="button"
-                      data-testid="copy-final"
-                      onClick={() => void copyFinal()}
-                      className="rounded border border-stone-400 px-2 py-1 text-xs hover:bg-stone-100"
+                      data-testid="advance-5"
+                      disabled={state.status !== "open"}
+                      onClick={() => void advance({ minutes: 5 })}
+                      className="rounded-md border border-stone-300 px-3 py-1.5 text-sm hover:bg-stone-50 disabled:opacity-40"
                     >
-                      {copied ? "Copied" : "Copy"}
+                      +5 min
                     </button>
-                    <a
-                      data-testid="download-final"
-                      href={`/api/events/${state.runId}/final.txt`}
-                      download={`final-headcount-${state.eventId || "event"}.txt`}
-                      className="rounded border border-stone-400 px-2 py-1 text-xs hover:bg-stone-100"
+                    <button
+                      type="button"
+                      data-testid="jump-close"
+                      disabled={state.status !== "open"}
+                      onClick={() => {
+                        demoCancel.current = true;
+                        void advance({ to: "close" });
+                      }}
+                      className="rounded-md bg-stone-800 px-3 py-1.5 text-sm text-white hover:bg-stone-700 disabled:opacity-40"
                     >
-                      Download .txt
-                    </a>
+                      Jump to close
+                    </button>
                   </div>
-                )}
-              </div>
-              <pre data-testid="final-report" className="whitespace-pre-wrap rounded bg-stone-900 p-3 font-mono text-sm text-stone-100">
-                {state.finalReport ?? (state.status === "invalid" ? "Not available: the guest list was invalid." : `Sent to the host when the RSVP window closes (minute ${W}).`)}
-              </pre>
-            </section>
-          </div>
+                </div>
+                <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-stone-100" aria-hidden>
+                  <div className="h-full rounded-full bg-[#3f6e4a] transition-all" style={{ width: `${W ? (state.virtualNow / W) * 100 : 0}%` }} />
+                </div>
+              </section>
+            )}
 
-          {/* Outbox */}
-          <section className="rounded-lg border border-stone-300 bg-white p-4">
-            <h2 className="mb-2 font-medium">
-              Outbox <span className="text-sm font-normal text-stone-500">({state.outbox.length} emails, oldest first)</span>
-            </h2>
-            <pre
-              data-testid="outbox"
-              className="max-h-[80vh] overflow-auto whitespace-pre-wrap rounded bg-stone-50 p-3 font-mono text-xs leading-relaxed text-stone-800"
-            >
-              {formatOutbox(state.outbox)}
-            </pre>
-          </section>
-        </div>
-      )}
-    </main>
+            {/* Summary cards */}
+            {summary && (
+              <section aria-label="Summary" className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+                <StatCard testId="stat-invited" label="Invited" value={summary.invited} sub={`${summary.awaiting} awaiting a clear answer`} tone="bg-stone-400" />
+                <StatCard
+                  testId="stat-attending"
+                  label="Attending"
+                  value={summary.attendingGuests}
+                  sub={`${summary.attendingPeople} people incl. plus-ones${summary.final ? "" : " (provisional)"}`}
+                  tone="bg-emerald-500"
+                />
+                <StatCard testId="stat-declined" label="Declined" value={summary.declined} sub="incl. stop requests and unresolved" tone="bg-stone-500" />
+                <StatCard
+                  testId="stat-waitlisted"
+                  label="Waitlisted"
+                  value={summary.waitlisted}
+                  sub={summary.final ? "notified at close" : "decided at close"}
+                  tone="bg-amber-500"
+                />
+                <div data-testid="stat-headcount" className={`${card} relative col-span-2 overflow-hidden p-4 sm:col-span-1`}>
+                  <div className={`absolute inset-x-0 top-0 h-1 ${overCap ? "bg-rose-500" : "bg-[#a07a3c]"}`} aria-hidden />
+                  <div className="text-xs font-medium uppercase tracking-wide text-stone-500">
+                    {summary.final ? "Final headcount" : "Requested seats"}
+                  </div>
+                  <div className="mt-1 text-3xl font-semibold tabular-nums text-stone-900">
+                    {summary.headcount}
+                    <span className="text-lg text-stone-400"> / {summary.capacity}</span>
+                  </div>
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-stone-100" aria-hidden>
+                    <div
+                      className={`h-full rounded-full ${overCap ? "bg-rose-500" : "bg-[#a07a3c]"}`}
+                      style={{ width: `${summary.capacity ? Math.min(100, (summary.headcount / summary.capacity) * 100) : 0}%` }}
+                    />
+                  </div>
+                  <div className="mt-1 text-xs text-stone-500">
+                    {summary.final ? "seated vs venue capacity" : overCap ? "over capacity: waitlist applies at close" : "of venue capacity"}
+                  </div>
+                </div>
+              </section>
+            )}
+
+            <div className="grid gap-6 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+              <div className="space-y-6">
+                {valid && (
+                  <>
+                    {/* Guests */}
+                    <section className={`${card} p-4`}>
+                      <div className="mb-3 flex items-baseline justify-between">
+                        <h2 className={sectionTitle}>Guests</h2>
+                        <span className="text-xs text-stone-400">{state.guests.length} on the list</span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table data-testid="guests" className="w-full text-left text-sm">
+                          <thead className="border-b border-stone-200 text-xs uppercase text-stone-500">
+                            <tr>
+                              <th className="py-2 pr-3 font-medium">ID</th>
+                              <th className="py-2 pr-3 font-medium">Name</th>
+                              <th className="py-2 pr-3 font-medium">Status</th>
+                              <th className="py-2 pr-3 text-right font-medium">Party</th>
+                              <th className="py-2 pr-3 font-medium">Dietary</th>
+                              <th className="py-2 text-right font-medium">Emails</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {state.guests.map((g) => (
+                              <tr key={g.id} data-testid={`guest-${g.id}`} className="border-t border-stone-100 hover:bg-stone-50">
+                                <td className="py-2 pr-3 font-mono text-xs text-stone-500">{g.id}</td>
+                                <td className="py-2 pr-3">
+                                  {g.name}
+                                  {g.vip && (
+                                    <span className="ml-2 rounded bg-[#a07a3c]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#8a6831]">★ VIP</span>
+                                  )}
+                                </td>
+                                <td className="py-2 pr-3">
+                                  <span className={`rounded px-2 py-0.5 text-xs font-semibold ${STATUS_STYLE[g.status] ?? ""}`}>{g.status}</span>
+                                </td>
+                                <td className="py-2 pr-3 text-right tabular-nums">{g.party}</td>
+                                <td className="py-2 pr-3 text-stone-600">{g.dietary.join(", ")}</td>
+                                <td className="py-2 text-right tabular-nums text-stone-600">{g.emailsSent}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </section>
+
+                    {/* Reply form */}
+                    <section className={`${card} p-4`}>
+                      <h2 className={`${sectionTitle} mb-3`}>Simulate a guest reply</h2>
+                      <form onSubmit={(e) => void onSend(e)} className="space-y-2" data-testid="reply-form">
+                        <div className="flex flex-wrap gap-2">
+                          <label className="sr-only" htmlFor="reply-guest">Guest</label>
+                          <select
+                            id="reply-guest"
+                            data-testid="reply-guest"
+                            value={replyGuest}
+                            onChange={(e) => setReplyGuest(e.target.value)}
+                            className="rounded-md border border-stone-300 bg-white px-2 py-1.5 text-sm"
+                          >
+                            {state.guests.map((g) => (
+                              <option key={g.id} value={g.id}>{g.id} · {g.name}</option>
+                            ))}
+                          </select>
+                          <label className="sr-only" htmlFor="reply-text">Reply text</label>
+                          <input
+                            id="reply-text"
+                            data-testid="reply-text"
+                            value={replyText}
+                            onChange={(e) => setReplyText(e.target.value)}
+                            placeholder="e.g. Yes, coming with my wife, she's vegan"
+                            className="min-w-0 flex-1 rounded-md border border-stone-300 px-2 py-1.5 text-sm"
+                          />
+                          <button
+                            type="submit"
+                            data-testid="reply-send"
+                            className="rounded-md bg-[#3f6e4a] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#335a3c]"
+                          >
+                            Send
+                          </button>
+                        </div>
+                      </form>
+                      {replyResult && (
+                        <div data-testid="reply-result" className="mt-3 rounded-lg bg-stone-50 p-2.5 text-sm">
+                          {replyResult.ok && replyResult.parsed ? (
+                            <>
+                              <b>{replyResult.guest_id}</b>: intent <b data-testid="parsed-intent">{replyResult.parsed.intent}</b>, plus-ones{" "}
+                              <b data-testid="parsed-plus-ones">{replyResult.parsed.plus_ones}</b>
+                              {replyResult.parsed.dietary.length > 0 && <>, dietary {replyResult.parsed.dietary.join(", ")}</>}
+                              <span className="text-stone-500"> · parser: {replyResult.parser}</span>
+                              {replyResult.ignored && <span className="text-amber-700"> · ignored ({replyResult.ignored})</span>}
+                              {!!replyResult.outbox_delta?.length && (
+                                <span className="text-stone-500"> · sent: {replyResult.outbox_delta.map((e) => e.subject).join("; ")}</span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-rose-800">{replyResult.error ?? "Reply failed"}</span>
+                          )}
+                        </div>
+                      )}
+                    </section>
+                  </>
+                )}
+
+                {/* Outbox */}
+                <section className={`${card} p-4`}>
+                  <div className="mb-2 flex items-baseline justify-between">
+                    <h2 className={sectionTitle}>Outbox</h2>
+                    <span className="text-xs text-stone-400">{state.outbox.length} emails, oldest first</span>
+                  </div>
+                  <pre
+                    data-testid="outbox"
+                    className="max-h-[70vh] overflow-auto whitespace-pre-wrap rounded-lg bg-stone-50 p-3 font-mono text-xs leading-relaxed text-stone-800"
+                  >
+                    {formatOutbox(state.outbox)}
+                  </pre>
+                </section>
+              </div>
+
+              <div className="space-y-6">
+                {/* Scoreboard */}
+                <section data-testid="scoreboard" className={`${card} p-4`} aria-labelledby="checks-h">
+                  <div className="mb-3 flex items-baseline justify-between gap-2">
+                    <h2 id="checks-h" className={sectionTitle}>Rule checks</h2>
+                    <span data-testid="checks-summary" className="text-sm font-semibold tabular-nums">
+                      <span className="text-emerald-700">{passed} passed</span>
+                      {failed > 0 && <span className="text-rose-700"> · {failed} failed</span>}
+                      {waiting > 0 && <span className="text-stone-500"> · {waiting} waiting</span>}
+                    </span>
+                  </div>
+                  <ul className="divide-y divide-stone-100">
+                    {checks.map((c) => (
+                      <li key={c.id} data-testid={`check-${c.id}`} data-result={c.result} className="flex items-start gap-3 py-2">
+                        <span
+                          className={`mt-0.5 inline-flex w-[4.5rem] shrink-0 items-center justify-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold ${RESULT_STYLE[c.result].badge}`}
+                        >
+                          <span aria-hidden>{RESULT_STYLE[c.result].icon}</span>
+                          {RESULT_STYLE[c.result].label}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-sm text-stone-800">{c.rule}</div>
+                          <div className="text-xs text-stone-500">{c.detail}</div>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-2 text-[11px] text-stone-400">Computed live in the browser from the event state; it does not change it.</p>
+                </section>
+
+                {/* Final report */}
+                <section className={`${card} p-4`}>
+                  <div className="mb-2 flex items-center gap-2">
+                    <h2 className={sectionTitle}>Final headcount email</h2>
+                    {state.finalReport && (
+                      <div className="ml-auto flex gap-2">
+                        <button
+                          type="button"
+                          data-testid="copy-final"
+                          onClick={() => void copyFinal()}
+                          className="rounded-md border border-stone-300 px-2 py-1 text-xs hover:bg-stone-50"
+                        >
+                          {copied ? "Copied" : "Copy"}
+                        </button>
+                        <a
+                          data-testid="download-final"
+                          href={`/api/events/${state.runId}/final.txt`}
+                          download={`final-headcount-${state.eventId || "event"}.txt`}
+                          className="rounded-md border border-stone-300 px-2 py-1 text-xs hover:bg-stone-50"
+                        >
+                          Download .txt
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                  <pre data-testid="final-report" className="whitespace-pre-wrap rounded-lg bg-stone-900 p-3 font-mono text-sm text-stone-100">
+                    {state.finalReport ?? (state.status === "invalid" ? "Not available: the guest list was invalid." : `Sent to the host when the RSVP window closes (minute ${W}).`)}
+                  </pre>
+                </section>
+              </div>
+            </div>
+          </>
+        )}
+      </main>
+    </div>
   );
 }
