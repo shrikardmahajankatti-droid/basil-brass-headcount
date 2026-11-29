@@ -14,8 +14,8 @@ An event host uploads one Excel file (sheets **Guests** and **Event**). The syst
 It only ever emails guests and the host (never the caterer). A bad file gets one error email to the host and
 nothing goes to guests.
 
-**Live:** __LIVE_URL__  (no login; every page and endpoint is public)
-**Repo:** __REPO_URL__
+**Live:** https://basil-brass-headcount-nine.vercel.app  (no login; every page and endpoint is public)
+**Repo:** https://github.com/shrikardmahajankatti-droid/basil-brass-headcount
 
 ---
 
@@ -36,7 +36,7 @@ idempotent and the final email can only ever be produced once.
 
 ## How graders can test
 
-Replace `$URL` with the live URL. Fixtures are in [`fixtures/`](fixtures) (`sample.xlsx`, `invalid/*`).
+Set `URL=https://basil-brass-headcount-nine.vercel.app` (the live URL). Fixtures are in [`fixtures/`](fixtures) (`sample.xlsx`, `invalid/*`).
 
 **Health**
 ```bash
