@@ -9,3 +9,5 @@ next-env.d.ts
 test-results
 playwright-report
 screenshots/*.tmp.png
+.env*
+!.env.example

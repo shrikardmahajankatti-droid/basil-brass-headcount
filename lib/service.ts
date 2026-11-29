@@ -28,9 +28,10 @@ async function readRosterInput(req: Request): Promise<ParsedInput> {
     } catch {
       return { result: noFile("Upload could not be read (malformed multipart body)"), replies: undefined };
     }
-    const file = form.get("file");
+    const named = form.get("file");
+    const file = named instanceof File ? named : [...form.values()].find((v): v is File => v instanceof File);
     const replies = form.get("replies") ?? undefined;
-    if (!file || typeof file === "string") return { result: noFile('No file uploaded (multipart field "file")'), replies };
+    if (!file) return { result: noFile('No file uploaded (multipart field "file")'), replies };
     const bytes = new Uint8Array(await file.arrayBuffer());
     return { result: await parseRosterFile(bytes, file.name || undefined), replies };
   }
@@ -46,6 +47,17 @@ async function readRosterInput(req: Request): Promise<ParsedInput> {
   }
   const raw = new Uint8Array(await req.arrayBuffer());
   if (raw.length === 0) return { result: noFile('No file uploaded (send multipart field "file" or JSON)'), replies: undefined };
+  // A JSON body sent without a JSON content-type (e.g. text/plain).
+  const firstChar = String.fromCharCode(raw.find((b) => b > 0x20) ?? 0);
+  if (firstChar === "{") {
+    try {
+      const body: unknown = JSON.parse(new TextDecoder().decode(raw));
+      const replies = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).replies : undefined;
+      return { result: parseRosterJson(body), replies };
+    } catch {
+      return { result: noFile("Request body is not valid JSON or an .xlsx file"), replies: undefined };
+    }
+  }
   return { result: await parseRosterFile(raw), replies: undefined };
 }
 
@@ -124,7 +136,7 @@ function clockOf(run: ValidRun, nowMs: number = Date.now()): number {
 /** Looks up a run by runId, or by eventId (latest run for that event). */
 export async function loadRun(idOrEventId: string): Promise<RunRecord> {
   const store = getStore();
-  const id = decodeURIComponent(idOrEventId).trim();
+  const id = idOrEventId.trim(); // Next.js has already decoded the route param
   const run = (await store.getRun(id)) ?? (await store.latestRunForEvent(id).then((rid) => (rid ? store.getRun(rid) : null)));
   if (!run) throw new HttpError(404, `No event run found for "${id}"`);
   return run;
@@ -272,8 +284,7 @@ export async function advanceEvent(runId: string, req: Request) {
   const before = simulate(run.roster, replies, nowBefore);
 
   const target = "to" in body ? W : Math.min(W, nowBefore + body.minutes);
-  run.manualOffset = Math.max(run.manualOffset, target);
-  await store.saveRun(run);
+  run.manualOffset = Math.max(run.manualOffset, await store.raiseOffset(run.runId, target));
 
   const now = clockOf(run);
   const after = simulate(run.roster, replies, now);

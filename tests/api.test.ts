@@ -229,6 +229,52 @@ describe("stateful flow (test 16)", () => {
   });
 });
 
+describe("review regressions", () => {
+  it("concurrent advances never move the clock backwards", async () => {
+    const { runId } = await createSample();
+    await Promise.all([
+      advance(postJson(`/api/events/${runId}/advance`, { minutes: 30 }), ctx(runId)),
+      advance(postJson(`/api/events/${runId}/advance`, { minutes: 5 }), ctx(runId)),
+      advance(postJson(`/api/events/${runId}/advance`, { minutes: 1 }), ctx(runId)),
+    ]);
+    const b = await body<{ virtualNow: number }>(await getEvent(get(`/api/events/${runId}`), ctx(runId)));
+    expect(b.virtualNow).toBeGreaterThanOrEqual(30);
+
+    const { runId: r2 } = await createSample();
+    await Promise.all([
+      advance(postJson(`/api/events/${r2}/advance`, { to: "close" }), ctx(r2)),
+      advance(postJson(`/api/events/${r2}/advance`, { minutes: 1 }), ctx(r2)),
+    ]);
+    const c = await body<{ status: string }>(await getEvent(get(`/api/events/${r2}`), ctx(r2)));
+    expect(c.status).toBe("closed");
+  });
+
+  it("an invalid upload does not take over the eventId alias", async () => {
+    const { runId } = await createSample();
+    const bad = INVALID_CASES.find((x) => x.key === "invalid-email");
+    if (!bad) throw new Error("missing case");
+    const { buffer, filename } = await bad.build();
+    expect((await createEvent(post("/api/events", multipart(buffer, filename)))).status).toBe(422);
+    const b = await body<{ runId: string; status: string }>(await getEvent(get("/api/events/EV-01"), ctx("EV-01")));
+    expect(b.runId).toBe(runId);
+    expect(b.status).toBe("open");
+  });
+
+  it("sniffs a JSON body without a JSON content-type, and a multipart file under another field name", async () => {
+    let res = await createEvent(post("/api/events?speed=0", JSON.stringify({ guests: SAMPLE_GUESTS, event: SAMPLE_EVENT }), { "content-type": "text/plain" }));
+    expect(res.status).toBe(201);
+    const fd = new FormData();
+    fd.append("upload", new Blob([(await buildXlsx(sampleSpec())).slice().buffer as ArrayBuffer]), "sample.xlsx");
+    res = await createEvent(post("/api/events?speed=0", fd));
+    expect(res.status).toBe(201);
+  });
+
+  it("a malformed percent-encoded id gives 404 JSON", async () => {
+    const res = await getEvent(get("/api/events/100%"), ctx("100%"));
+    expect(res.status).toBe(404);
+  });
+});
+
 describe("POST /api/simulate (test 16)", () => {
   it("multipart file + replies string -> full outbox and golden final report", async () => {
     const res = await simulateRoute(

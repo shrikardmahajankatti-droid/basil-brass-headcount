@@ -46,25 +46,33 @@ const STOP: RegExp[] = [
   /\bleave me alone\b/,
   /\bremove me\b/,
   /\b(don't|dont|do not) (contact|email|e-mail|message|mail|text)\b/,
-  /^stop[.!]*$/,
+  /\btake me off\b/,
+  /\bopt(-| )?out\b/,
+  /^(please )?stop[.!]*$/,
 ];
 
-// Phrases that contain decline/attend words but don't mean them; removed before intent matching.
-const NEUTRALISE: RegExp[] = [
+// Phrases that contain decline words but don't mean "not coming"; removed before any intent matching.
+const BENIGN: RegExp[] = [
   /\bno (dietary|diet|food|special|particular|problems?|worries|issues?|restrictions?|requirements?|allerg\w*|preferences?|(pea)?nuts?|gluten|dairy|onions?|garlic|meat|eggs?|pork|beef)\b/g,
-  /\b(can't|cannot|can not) wait\b/g,
-  /\bwon't miss\b/g,
-  /\bnot sure\b/g, // handled as maybe below; stops "sure" counting as yes
-  /\bnot (coming|attending)\b/g, // handled as declined below; stops "coming" counting as yes
+  /\bno (guests?|plus[- ]ones?|one else|kids|children|companions?)\b/g,
+  /\b(can't|cant|cannot|can not) (wait|eat|have|take|do|tolerate|stay|drink)\b/g,
+  /\b(won't|wont|will not) (miss|be bringing|bring|need|have|require|be late)\b/g,
+];
+
+// Removed before matching "attending" only: they contain yes-words but are not a yes.
+const NOT_A_YES: RegExp[] = [
+  /\bnot sure\b/g,
+  /\bnot (coming|attending)\b/g,
+  /\b(definitely|absolutely|of course|certainly|surely) not\b/g,
 ];
 
 const DECLINED: RegExp[] = [
   /\bno\b/,
   /\bnope\b/,
-  /\b(can't|cant|cannot|can not) make it\b/,
-  /\b(can't|cant|cannot|can not)\b/,
-  /\b(won't|wont|will not)\b/,
+  /\b(can't|cant|cannot|can not) (make it|come|attend|join|be there|go)\b/,
+  /\b(won't|wont|will not) (be (coming|attending|able|there|joining|making it)|make it|come|attend|join)\b/,
   /\bnot (coming|attending|able|going to make it)\b/,
+  /\b(definitely|absolutely|of course|certainly|surely) not\b/,
   /\bregrets?\b/,
   /\bunable\b/,
   /\bdecline\b/,
@@ -110,10 +118,10 @@ const DIETARY_PATTERNS: [DietaryLabel, RegExp][] = [
   ["vegetarian", /(?<!non[\s-]?)\b(vegetarian|veggie|veg)\b/],
   ["vegan", /\bvegan\b/],
   ["jain", /\bjain\b/],
-  ["gluten-free", /\bgluten[\s-]?free\b|\bno gluten\b|\bc(o)?eliac\b|\bgluten intoleran/],
+  ["gluten-free", /\bgluten[\s-]?free\b|\bno gluten\b|\bc(o)?eliac\b|\bgluten intoleran|\b(can't|cannot|can not|don't|do not) (eat|have|take) gluten\b/],
   ["halal", /\bhalal\b/],
   ["nut allergy", /\b(pea)?nut[\s-]?allerg|\ballergic to (pea)?nuts?\b|\bno (pea)?nuts?\b|\bnut[\s-]?free\b/],
-  ["dairy-free", /\bdairy[\s-]?free\b|\blactose\b|\bno dairy\b/],
+  ["dairy-free", /\bdairy[\s-]?free\b|\blactose\b|\bno dairy\b|\b(can't|cannot|can not|don't|do not) (eat|have|take) dairy\b/],
   ["eggetarian", /\beggetarian\b/],
   ["kosher", /\bkosher\b/],
 ];
@@ -137,7 +145,8 @@ const NUMBERED_PEOPLE = new RegExp(
   String.raw`\b${NUM} (?:more )?(guests?|people|persons?|others|adults?|plus[- ]ones?|kids?|children|child|friends?|colleagues?|sons?|daughters?|cousins?|relatives?)\b`,
   "g",
 );
-const UNNUMBERED_PLURAL = /\bmy (kids|children|friends|colleagues|sons|daughters|parents|cousins)\b/g;
+const UNNUMBERED_PLURAL = /\b(?:my|our|and|the) (kids|children|friends|colleagues|sons|daughters|parents|cousins)\b/g;
+const INDEFINITE_COMPANION = /\b(?:bring|bringing|with|plus) (?:a|an) (friend|guest|colleague|partner|plus[- ]one|companion|date|family member)\b/g;
 
 export function extractPlusOnes(text: string): number {
   const t = normalise(text);
@@ -153,6 +162,7 @@ export function extractPlusOnes(text: string): number {
   let counted = relations.size;
   for (const m of t.matchAll(NUMBERED_PEOPLE)) counted += toNum(m[1]);
   counted += 2 * [...t.matchAll(UNNUMBERED_PLURAL)].length;
+  counted += [...t.matchAll(INDEFINITE_COMPANION)].length;
 
   return Math.min(MAX_PLUS_ONES, Math.max(0, explicit, counted));
 }
@@ -167,12 +177,14 @@ export function parseRules(text: string): RulesResult {
   if (t === "") return { parsed: { intent: "unclear", plus_ones: 0, dietary: [] }, confident: true };
   if (matchesAny(t, STOP)) return { parsed: { intent: "stop", plus_ones: 0, dietary: [] }, confident: true };
 
-  let cleaned = t;
-  for (const re of NEUTRALISE) cleaned = cleaned.replace(re, " ");
+  let benign = t;
+  for (const re of BENIGN) benign = benign.replace(re, " ");
+  let yesText = benign;
+  for (const re of NOT_A_YES) yesText = yesText.replace(re, " ");
 
-  const declined = matchesAny(t.includes("not coming") || t.includes("not attending") ? t : cleaned, DECLINED);
+  const declined = matchesAny(benign, DECLINED);
   const maybe = matchesAny(t, MAYBE);
-  const attending = matchesAny(cleaned, ATTENDING);
+  const attending = matchesAny(yesText, ATTENDING);
   const signals = [declined, maybe, attending].filter(Boolean).length;
 
   const intent: Intent = declined ? "declined" : maybe ? "maybe" : attending ? "attending" : "unclear";
