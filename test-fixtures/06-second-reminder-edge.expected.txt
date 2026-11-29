@@ -1,0 +1,9 @@
+G001 | ATTENDING | 1
+G002 | NO_REPLY | 0
+G003 | NO_REPLY | 0
+G004 | NO_REPLY | 0
+G005 | ATTENDING | 1
+
+Total headcount: 2
+Dietary requirements:
+none

@@ -1,0 +1,15 @@
+G001 | ATTENDING | 5
+G002 | ATTENDING | 5
+G003 | ATTENDING | 3
+G004 | ATTENDING | 1
+G005 | ATTENDING | 3
+G006 | ATTENDING | 1
+
+Total headcount: 18
+Dietary requirements:
+dairy-free: 1
+gluten-free: 1
+halal: 1
+jain: 1
+vegan: 1
+vegetarian: 1

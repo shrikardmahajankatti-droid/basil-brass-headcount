@@ -1,0 +1,10 @@
+G001 | ATTENDING | 4
+G002 | ATTENDING | 3
+G003 | WAITLISTED | 0
+G004 | ATTENDING | 1
+G005 | WAITLISTED | 0
+G006 | ATTENDING | 1
+
+Total headcount: 9
+Dietary requirements:
+none

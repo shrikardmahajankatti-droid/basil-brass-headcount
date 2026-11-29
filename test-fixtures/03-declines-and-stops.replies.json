@@ -1,0 +1,22 @@
+[
+  {
+    "guest_id": "G001",
+    "text": "Unfortunately I can't attend, sorry",
+    "at_minute": 1
+  },
+  {
+    "guest_id": "G002",
+    "text": "Please stop emailing me",
+    "at_minute": 1
+  },
+  {
+    "guest_id": "G003",
+    "text": "Yes, coming",
+    "at_minute": 2
+  },
+  {
+    "guest_id": "G004",
+    "text": "Yes, with my wife",
+    "at_minute": 3
+  }
+]

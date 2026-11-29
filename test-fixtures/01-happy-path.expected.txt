@@ -1,0 +1,10 @@
+G001 | ATTENDING | 2
+G002 | ATTENDING | 1
+G003 | DECLINED | 0
+G004 | ATTENDING | 1
+G005 | ATTENDING | 2
+G006 | DECLINED | 0
+
+Total headcount: 6
+Dietary requirements:
+vegetarian: 1

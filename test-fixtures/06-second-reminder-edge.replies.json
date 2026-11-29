@@ -1,0 +1,12 @@
+[
+  {
+    "guest_id": "G001",
+    "text": "Yes, coming",
+    "at_minute": 20
+  },
+  {
+    "guest_id": "G005",
+    "text": "Yes, sorry for the delay, I'll be there",
+    "at_minute": 35
+  }
+]

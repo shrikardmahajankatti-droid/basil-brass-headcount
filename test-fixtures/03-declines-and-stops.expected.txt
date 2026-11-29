@@ -1,0 +1,9 @@
+G001 | DECLINED | 0
+G002 | DECLINED | 0
+G003 | ATTENDING | 1
+G004 | ATTENDING | 2
+G005 | NO_REPLY | 0
+
+Total headcount: 3
+Dietary requirements:
+none

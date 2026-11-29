@@ -1,0 +1,32 @@
+[
+  {
+    "guest_id": "G002",
+    "text": "Yes, coming +2",
+    "at_minute": 2
+  },
+  {
+    "guest_id": "G003",
+    "text": "Yes, coming with my sister",
+    "at_minute": 3
+  },
+  {
+    "guest_id": "G004",
+    "text": "Yes, I'll come",
+    "at_minute": 5
+  },
+  {
+    "guest_id": "G005",
+    "text": "Yes, coming with my parents",
+    "at_minute": 6
+  },
+  {
+    "guest_id": "G006",
+    "text": "Yes, just me",
+    "at_minute": 10
+  },
+  {
+    "guest_id": "G001",
+    "text": "Yes, coming with my husband and 2 kids",
+    "at_minute": 25
+  }
+]

@@ -1,0 +1,9 @@
+G001 | NO_REPLY | 0
+G002 | ATTENDING | 2
+G003 | NO_REPLY | 0
+G004 | ATTENDING | 1
+
+Total headcount: 3
+Dietary requirements:
+none
+Escalated VIPs (not counted): G001

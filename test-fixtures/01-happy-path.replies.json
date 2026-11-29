@@ -1,0 +1,32 @@
+[
+  {
+    "guest_id": "G001",
+    "text": "Yes, I'll be there with my husband",
+    "at_minute": 2
+  },
+  {
+    "guest_id": "G002",
+    "text": "Yes, coming alone",
+    "at_minute": 3
+  },
+  {
+    "guest_id": "G003",
+    "text": "Sorry, can't make it, I'm travelling",
+    "at_minute": 4
+  },
+  {
+    "guest_id": "G004",
+    "text": "Count me in, vegetarian please",
+    "at_minute": 5
+  },
+  {
+    "guest_id": "G005",
+    "text": "Yes! Bringing my mother",
+    "at_minute": 6
+  },
+  {
+    "guest_id": "G006",
+    "text": "No, sorry, I won't be able to come",
+    "at_minute": 7
+  }
+]
