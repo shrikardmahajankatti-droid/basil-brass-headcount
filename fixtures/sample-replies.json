@@ -1,0 +1,47 @@
+[
+  {
+    "guest_id": "G001",
+    "text": "Yes, will bring my wife, she's vegan",
+    "at_minute": 2
+  },
+  {
+    "guest_id": "G002",
+    "text": "Sorry, can't make it",
+    "at_minute": 3
+  },
+  {
+    "guest_id": "G003",
+    "text": "maybe, let me check",
+    "at_minute": 4
+  },
+  {
+    "guest_id": "G005",
+    "text": "please stop emailing me",
+    "at_minute": 5
+  },
+  {
+    "guest_id": "G006",
+    "text": "count me in +1",
+    "at_minute": 6
+  },
+  {
+    "guest_id": "G007",
+    "text": "yes, jain food please",
+    "at_minute": 8
+  },
+  {
+    "guest_id": "G008",
+    "text": "maybe",
+    "at_minute": 9
+  },
+  {
+    "guest_id": "G008",
+    "text": "hmm not sure",
+    "at_minute": 12
+  },
+  {
+    "guest_id": "G003",
+    "text": "yes coming, vegetarian",
+    "at_minute": 20
+  }
+]

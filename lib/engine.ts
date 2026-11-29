@@ -104,14 +104,14 @@ export function simulate(roster: Roster, replies: StoredReply[], untilMinute: nu
     at_minute: r.at_minute,
     text: r.text,
     intent: r.parsed.intent,
-    outcome: r.at_minute > W ? "late" : "pending",
+    outcome: r.late || r.at_minute > W ? "late" : "pending",
   }));
   const logBySeq = new Map(replyLog.map((l) => [l.seq, l]));
 
   const applyReply = (r: StoredReply) => {
     const s = byId.get(r.guest_id);
     const log = logBySeq.get(r.seq);
-    if (!s || !log) return;
+    if (!s || !log || log.outcome === "late") return;
     if (isFinal(s.status)) {
       log.outcome = "ignored_final";
       return;
@@ -148,7 +148,7 @@ export function simulate(roster: Roster, replies: StoredReply[], untilMinute: nu
   // Timeline of minutes at which something can happen.
   const reminderMinutes = [G, 2 * G].filter((m) => m < W);
   const points = new Set<number>([0, ...reminderMinutes, W]);
-  for (const r of ordered) if (r.at_minute <= W) points.add(r.at_minute);
+  for (const r of ordered) if (!r.late && r.at_minute <= W) points.add(r.at_minute);
   const timeline = [...points].filter((m) => m <= now).sort((a, b) => a - b);
 
   for (const m of timeline) {

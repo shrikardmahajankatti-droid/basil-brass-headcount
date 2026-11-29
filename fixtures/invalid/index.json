@@ -1,0 +1,107 @@
+{
+  "empty-file": {
+    "file": "invalid/empty-file.xlsx",
+    "expectError": "File is empty",
+    "inputErrorEmails": 0
+  },
+  "not-xlsx": {
+    "file": "invalid/not-xlsx.csv",
+    "expectError": "not an .xlsx",
+    "inputErrorEmails": 0
+  },
+  "unreadable": {
+    "file": "invalid/unreadable.xlsx",
+    "expectError": "could not be read",
+    "inputErrorEmails": 0
+  },
+  "missing-guests-sheet": {
+    "file": "invalid/missing-guests-sheet.xlsx",
+    "expectError": "Missing Guests sheet",
+    "inputErrorEmails": 1
+  },
+  "missing-event-sheet": {
+    "file": "invalid/missing-event-sheet.xlsx",
+    "expectError": "Missing Event sheet",
+    "inputErrorEmails": 0
+  },
+  "missing-column": {
+    "file": "invalid/missing-column.xlsx",
+    "expectError": "missing required column \"email\"",
+    "inputErrorEmails": 1
+  },
+  "empty-guest-list": {
+    "file": "invalid/empty-guest-list.xlsx",
+    "expectError": "guest list is empty",
+    "inputErrorEmails": 1
+  },
+  "missing-guest-id": {
+    "file": "invalid/missing-guest-id.xlsx",
+    "expectError": "missing guest_id",
+    "inputErrorEmails": 1
+  },
+  "duplicate-guest-id": {
+    "file": "invalid/duplicate-guest-id.xlsx",
+    "expectError": "duplicate guest_id \"G001\"",
+    "inputErrorEmails": 1
+  },
+  "missing-email": {
+    "file": "invalid/missing-email.xlsx",
+    "expectError": "missing email",
+    "inputErrorEmails": 1
+  },
+  "invalid-email": {
+    "file": "invalid/invalid-email.xlsx",
+    "expectError": "invalid email \"kabir.rao(at)example\"",
+    "inputErrorEmails": 1
+  },
+  "duplicate-email": {
+    "file": "invalid/duplicate-email.xlsx",
+    "expectError": "duplicate email \"aarav.mehta@example.com\"",
+    "inputErrorEmails": 1
+  },
+  "event-no-data-row": {
+    "file": "invalid/event-no-data-row.xlsx",
+    "expectError": "Event sheet has no data row",
+    "inputErrorEmails": 0
+  },
+  "missing-event-id": {
+    "file": "invalid/missing-event-id.xlsx",
+    "expectError": "missing event_id",
+    "inputErrorEmails": 1
+  },
+  "missing-host-email": {
+    "file": "invalid/missing-host-email.xlsx",
+    "expectError": "missing host_email",
+    "inputErrorEmails": 0
+  },
+  "invalid-host-email": {
+    "file": "invalid/invalid-host-email.xlsx",
+    "expectError": "invalid host_email \"host-at-basilbrass\"",
+    "inputErrorEmails": 0
+  },
+  "bad-capacity": {
+    "file": "invalid/bad-capacity.xlsx",
+    "expectError": "venue_capacity must be a positive integer",
+    "inputErrorEmails": 1
+  },
+  "bad-reminder-gap": {
+    "file": "invalid/bad-reminder-gap.xlsx",
+    "expectError": "reminder_gap_minutes must be a positive integer",
+    "inputErrorEmails": 1
+  },
+  "bad-window": {
+    "file": "invalid/bad-window.xlsx",
+    "expectError": "rsvp_window_minutes must be a positive integer",
+    "inputErrorEmails": 1
+  },
+  "window-over-120": {
+    "file": "invalid/window-over-120.xlsx",
+    "expectError": "rsvp_window_minutes must be 120 or less",
+    "inputErrorEmails": 1
+  },
+  "invalid-vip": {
+    "file": "invalid/invalid-vip.xlsx",
+    "expectError": "invalid vip value \"sometimes\"",
+    "inputErrorEmails": 1
+  }
+}

@@ -52,6 +52,8 @@ export interface StoredReply {
   text: string;
   at_minute: number;
   parsed: ParsedReply;
+  /** Arrived after the RSVP window closed: logged, never applied. */
+  late?: boolean;
 }
 
 export type EmailKind =

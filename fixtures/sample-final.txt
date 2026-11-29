@@ -1,0 +1,15 @@
+G001 | ATTENDING | 2
+G002 | DECLINED | 0
+G003 | WAITLISTED | 0
+G004 | NO_REPLY | 0
+G005 | DECLINED | 0
+G006 | ATTENDING | 2
+G007 | ATTENDING | 1
+G008 | DECLINED | 0
+G009 | NO_REPLY | 0
+
+Total headcount: 5
+Dietary requirements:
+jain: 1
+vegan: 1
+Escalated VIPs (not counted): G004
