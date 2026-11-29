@@ -64,6 +64,7 @@ function checkOutbox(name: string, outbox: Email[]) {
   check(`${name}: every subject starts with "[EV-01] "`, outbox.every((e) => e.subject.startsWith("[EV-01] ")));
   check(`${name}: every recipient is a guest or the host`, outbox.every((e) => allowed.has(e.to)));
   check(`${name}: exactly one Final headcount`, outbox.filter((e) => e.subject === "[EV-01] Final headcount").length === 1);
+  check(`${name}: no seat-confirmed emails`, !outbox.some((e) => e.subject.includes("Confirmed")));
 }
 
 async function main() {
@@ -95,6 +96,9 @@ async function main() {
 
   const simJson = await req("/api/simulate", jsonInit({ guests: SAMPLE_GUESTS, event: SAMPLE_EVENT, replies: SAMPLE_REPLIES }));
   check("POST /api/simulate (JSON) -> golden report", simJson.status === 200 && simJson.json?.finalReport === SAMPLE_FINAL_REPORT);
+
+  const long = await req("/api/simulate", { method: "POST", body: form("long-window.xlsx", "long-window.xlsx", { replies: JSON.stringify(SAMPLE_REPLIES) }) });
+  check("RSVP window of 180 min runs (200, not 422) with the golden report", long.status === 200 && long.json?.virtualNow === 180 && long.json?.finalReport === SAMPLE_FINAL_REPORT, `status ${long.status} ${long.text.slice(0, 200)}`);
 
   // Invalid fixtures
   const index = JSON.parse(readFileSync(path.join(FIX, "invalid", "index.json"), "utf8")) as Record<

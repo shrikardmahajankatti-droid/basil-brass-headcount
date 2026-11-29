@@ -1,7 +1,6 @@
 import ExcelJS from "exceljs";
 import type { EventInfo, Guest, PartialEvent, RosterError, RosterResult } from "@/lib/types";
 
-export const MAX_WINDOW_MINUTES = 120;
 const GUEST_REQUIRED = ["guest_id", "name", "email"] as const;
 const GUEST_OPTIONAL = ["vip"] as const;
 const EVENT_REQUIRED = [
@@ -156,14 +155,6 @@ function validate(guestTable: Table | null, eventTable: Table | null, errors: Ro
         } else {
           ints[k] = n;
         }
-      }
-      if (ints.rsvp_window_minutes !== undefined && ints.rsvp_window_minutes > MAX_WINDOW_MINUTES) {
-        errors.push({
-          sheet: "Event",
-          row,
-          message: `Event: rsvp_window_minutes must be ${MAX_WINDOW_MINUTES} or less (got ${ints.rsvp_window_minutes})`,
-        });
-        ok = false;
       }
       if (ok) {
         event = {

@@ -60,7 +60,6 @@ export type EmailKind =
   | "invite"
   | "reminder"
   | "clarification"
-  | "confirmed"
   | "waitlisted"
   | "escalation"
   | "final"
@@ -77,7 +76,8 @@ export interface Email {
 }
 
 export type FinalStatus = "ATTENDING" | "DECLINED" | "WAITLISTED" | "NO_REPLY";
-export type OpenStatus = "INVITED" | "YES" | "CLARIFYING" | "DECLINED" | "STOPPED";
+/** UNRESOLVED = still maybe/unclear after the one clarification (final, reported via STATUS_FOR_UNRESOLVED_MAYBE). */
+export type OpenStatus = "INVITED" | "YES" | "CLARIFYING" | "UNRESOLVED" | "DECLINED" | "STOPPED";
 
 export interface GuestView {
   id: string;

@@ -2,7 +2,6 @@ import { OutboxWriter } from "@/lib/outbox";
 import { buildFinalReport, type ReportRow } from "@/lib/report";
 import {
   clarificationBody,
-  confirmedBody,
   escalationBody,
   inviteBody,
   reminderBody,
@@ -60,7 +59,31 @@ interface GuestState {
   escalated: boolean;
 }
 
-const isFinal = (s: OpenStatus) => s === "DECLINED" || s === "STOPPED";
+/**
+ * Judgment call: a guest still maybe/unclear after their one clarification (or with no answer by W)
+ * "counts as not attending". Reported as DECLINED; change this one line to report them differently.
+ */
+export const STATUS_FOR_UNRESOLVED_MAYBE: FinalStatus = "DECLINED";
+
+/** Judgment call: a guest who asked to stop being emailed. Reported as DECLINED; flip here. */
+export const STATUS_FOR_STOP: FinalStatus = "DECLINED";
+
+const isFinal = (s: OpenStatus) => s === "DECLINED" || s === "STOPPED" || s === "UNRESOLVED";
+
+function finalStatusFor(s: OpenStatus): FinalStatus {
+  switch (s) {
+    case "INVITED":
+      return "NO_REPLY";
+    case "STOPPED":
+      return STATUS_FOR_STOP;
+    case "CLARIFYING":
+    case "UNRESOLVED":
+      return STATUS_FOR_UNRESOLVED_MAYBE;
+    case "DECLINED":
+    case "YES": // only reached if not allocated, which close() never leaves
+      return "DECLINED";
+  }
+}
 
 /**
  * Pure, deterministic replay of an event from the roster and the reply log up to `untilMinute`.
@@ -91,7 +114,7 @@ export function simulate(roster: Roster, replies: StoredReply[], untilMinute: nu
   );
   const byId = new Map(states.map((s) => [s.guest.guest_id, s]));
 
-  const mailGuest = (s: GuestState, minute: number, kind: "invite" | "reminder" | "clarification" | "confirmed" | "waitlisted", subject: string, body: string) => {
+  const mailGuest = (s: GuestState, minute: number, kind: "invite" | "reminder" | "clarification" | "waitlisted", subject: string, body: string) => {
     outbox.send({ minute, to: s.guest.email, subject, body, kind, guest_id: s.guest.guest_id });
     s.emailsSent += 1;
   };
@@ -129,7 +152,7 @@ export function simulate(roster: Roster, replies: StoredReply[], untilMinute: nu
       case "maybe":
       case "unclear":
         if (s.clarificationSent) {
-          s.status = "DECLINED";
+          s.status = "UNRESOLVED";
         } else {
           s.clarificationSent = true;
           s.status = "CLARIFYING";
@@ -192,19 +215,17 @@ export function simulate(roster: Roster, replies: StoredReply[], untilMinute: nu
     }
     for (const s of states) {
       if (s.final) continue;
-      s.final = s.status === "INVITED" ? "NO_REPLY" : "DECLINED";
+      s.final = finalStatusFor(s.status);
     }
-    // 2. Seat emails (input order).
+    // 2. Waitlist emails (input order). ATTENDING guests get no email at close.
     for (const s of states) {
-      if (s.final === "ATTENDING") {
-        mailGuest(s, minute, "confirmed", subjects.confirmed(ev.event_id, ev.event_name), confirmedBody(s.guest.name, ev.event_name, 1 + s.plusOnes, s.dietary));
-      } else if (s.final === "WAITLISTED") {
+      if (s.final === "WAITLISTED") {
         mailGuest(s, minute, "waitlisted", subjects.waitlisted(ev.event_id, ev.event_name), waitlistBody(s.guest.name, ev.event_name));
       }
     }
-    // 3. Escalate silent VIPs to the host.
+    // 3. Escalate VIPs who never replied to the host.
     for (const s of states) {
-      if (s.guest.vip && s.final === "NO_REPLY") {
+      if (s.guest.vip && !s.replied) {
         s.escalated = true;
         outbox.send({
           minute,

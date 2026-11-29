@@ -94,11 +94,6 @@
     "expectError": "rsvp_window_minutes must be a positive integer",
     "inputErrorEmails": 1
   },
-  "window-over-120": {
-    "file": "invalid/window-over-120.xlsx",
-    "expectError": "rsvp_window_minutes must be 120 or less",
-    "inputErrorEmails": 1
-  },
   "invalid-vip": {
     "file": "invalid/invalid-vip.xlsx",
     "expectError": "invalid vip value \"sometimes\"",

@@ -1,6 +1,6 @@
 /**
  * Writes fixtures/sample.xlsx, fixtures/template.xlsx, fixtures/sample-replies.json,
- * fixtures/sample-final.txt and one fixtures/invalid/<case>.* per input error.
+ * fixtures/sample-final.txt, fixtures/long-window.xlsx (valid, W=180) and one fixtures/invalid/<case>.* per input error.
  * Usage: npm run fixtures
  */
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   buildXlsx,
   INVALID_CASES,
+  longWindowSpec,
   SAMPLE_FINAL_REPORT,
   SAMPLE_REPLIES,
   sampleSpec,
@@ -21,6 +22,7 @@ async function main() {
 
   writeFileSync(path.join(root, "sample.xlsx"), await buildXlsx(sampleSpec()));
   writeFileSync(path.join(root, "template.xlsx"), await buildXlsx(templateSpec()));
+  writeFileSync(path.join(root, "long-window.xlsx"), await buildXlsx(longWindowSpec()));
   writeFileSync(path.join(root, "sample-replies.json"), JSON.stringify(SAMPLE_REPLIES, null, 2) + "\n");
   writeFileSync(path.join(root, "sample-final.txt"), SAMPLE_FINAL_REPORT);
 

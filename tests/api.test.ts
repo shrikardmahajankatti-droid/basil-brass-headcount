@@ -8,7 +8,7 @@ import { POST as simulateRoute } from "@/app/api/simulate/route";
 import { GET as health } from "@/app/api/health/route";
 import { GET as template } from "@/app/api/template/route";
 import { GET as sample } from "@/app/api/sample/route";
-import { buildXlsx, INVALID_CASES, SAMPLE_EVENT, SAMPLE_FINAL_REPORT, SAMPLE_GUESTS, SAMPLE_REPLIES, sampleSpec } from "@/lib/fixtures";
+import { buildXlsx, INVALID_CASES, longWindowSpec, SAMPLE_EVENT, SAMPLE_FINAL_REPORT, SAMPLE_GUESTS, SAMPLE_REPLIES, sampleSpec } from "@/lib/fixtures";
 import { parseRosterFile } from "@/lib/roster";
 import type { Email } from "@/lib/types";
 
@@ -298,6 +298,18 @@ describe("POST /api/simulate (test 16)", () => {
     const b = await body<{ finalReport: string }>(res);
     expect(b.finalReport).toContain("Escalated VIPs (not counted): G001, G004");
     expect(b.finalReport).toContain("Total headcount: 0");
+  });
+
+  it("a window above 120 minutes runs instead of failing with 422", async () => {
+    const bytes = await buildXlsx(longWindowSpec());
+    const created = await createEvent(post("/api/events?speed=0", multipart(bytes, "long-window.xlsx")));
+    expect(created.status).toBe(201);
+    const res = await simulateRoute(post("/api/simulate", multipart(bytes, "long-window.xlsx", { replies: JSON.stringify(SAMPLE_REPLIES) })));
+    expect(res.status).toBe(200);
+    const b = await body<{ virtualNow: number; finalReport: string; outbox: Email[] }>(res);
+    expect(b.virtualNow).toBe(180);
+    expect(b.finalReport).toBe(SAMPLE_FINAL_REPORT);
+    expect(b.outbox.filter((e) => e.kind === "final")).toHaveLength(1);
   });
 
   it("unknown guest in replies -> 404; malformed replies -> 400", async () => {

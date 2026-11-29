@@ -96,11 +96,11 @@ One `.xlsx` per event. Sheet names and headers are matched case-insensitively, t
 Blank rows are ignored. Hyperlink, rich-text and formula cells are read as text; `mailto:` is stripped.
 
 **Guests**: `guest_id`, `name`, `email`, `vip` (Yes/No/Y/N/True/False/1/0, any case; blank = No)
-**Event** (first data row): `event_id`, `event_name`, `venue_capacity`, `host_email`, `reminder_gap_minutes`, `rsvp_window_minutes` (≤ 120)
+**Event** (first data row): `event_id`, `event_name`, `venue_capacity`, `host_email`, `reminder_gap_minutes`, `rsvp_window_minutes` (any positive integer; longer than 2 hours is fine)
 
 All problems are collected (not just the first): missing/unreadable/non-xlsx file, missing sheet, missing column,
 empty guest list, missing/duplicate `guest_id`, missing/invalid/duplicate email, no Event data row, missing
-`event_id`, missing/invalid `host_email`, non-positive-integer capacity/gap/window, window above 120, invalid `vip`.
+`event_id`, missing/invalid `host_email`, non-positive-integer capacity/gap/window, invalid `vip`.
 The host gets one email listing each as `- <problem> (row N)`.
 
 ## Exact string contract
@@ -112,7 +112,6 @@ All in [`lib/strings.ts`](lib/strings.ts), tested by exact match. Prefix `[<even
 | Invite | `[EV-01] RSVP: <event_name>` |
 | Reminder | `[EV-01] Reminder <n>: RSVP for <event_name>` (n = 1, 2) |
 | Clarification | `[EV-01] Quick clarification: <event_name>` |
-| Seat confirmed | `[EV-01] Confirmed: <event_name>` |
 | Waitlist | `[EV-01] Waitlisted: <event_name>` (body contains `You are on the waitlist`) |
 | VIP escalation | `[EV-01] ESCALATION [G004]` (to host, one per VIP) |
 | Final report | `[EV-01] Final headcount` (exactly one, to host) |
@@ -143,10 +142,10 @@ Each guest line matches `/^G\d+ \| (ATTENDING|DECLINED|WAITLISTED|NO_REPLY) \| \
 - **t = 0**: one invite per guest.
 - **Reminders** at G and 2G, only while t < W, only for guests who have never replied. Max 2.
 - **declined**: final, never emailed again (no acknowledgement, no seat email).
-- **stop** ("unsubscribe", "stop emailing", "leave me alone", "remove me", "don't contact"): final, never emailed again, reported as DECLINED. Stop wins over everything.
-- **maybe / unclear**: first time → exactly one clarification, straight away. A second maybe/unclear, or no answer by W → DECLINED.
+- **stop** ("unsubscribe", "stop emailing", "leave me alone", "remove me", "don't contact"): final, never emailed again, reported as DECLINED (`STATUS_FOR_STOP`). Stop wins over everything.
+- **maybe / unclear**: first time → exactly one clarification, straight away. A second maybe/unclear, or no answer by W → DECLINED (`STATUS_FOR_UNRESOLVED_MAYBE`).
 - **attending**: records plus-ones, dietary and the reply minute. A later reply updates plus-ones and dietary.
-- **Close at W**: seat VIPs first, then everyone else, each in reply order (ties by input order). A party is seated only if the whole party fits; otherwise it is WAITLISTED and the next party is tried. Then Confirmed / Waitlisted emails, then one ESCALATION per silent VIP, then the single Final headcount. Nothing is confirmed before close, so a late VIP can never bump someone already confirmed.
+- **Close at W**: seat VIPs first, then everyone else, each in reply order (ties by input order). A party is seated only if the whole party fits; otherwise it is WAITLISTED and the next party is tried. Then a Waitlisted email to each WAITLISTED guest (ATTENDING guests get **no** email at close), then one ESCALATION to the host per VIP who never replied, then the single Final headcount. No seat emails go out before close, so a late VIP can never bump someone who was already told anything.
 - **Replies after W** are logged as late and ignored. Unknown guests → 404.
 - The outbox writer throws if a recipient is not a guest or the host.
 
@@ -165,7 +164,7 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
    minute-15 reminder already sent, so the outbox is append-only as the clock moves.
 3. A reply posted after close (or with `at_minute` > W) is stored as **late** and ignored (200, `"ignored":"late"`);
    `at_minute` earlier than the current virtual minute is rejected with 400.
-4. A second maybe/unclear is a final DECLINED; later replies from that guest are ignored.
+4. A second maybe/unclear is final; later replies from that guest are ignored.
 5. A maybe/unclear from a guest who had said yes (and has not had a clarification) triggers the one clarification
    and removes the provisional yes until they confirm again.
 6. Dietary counts are per ATTENDING party: a label mentioned in a party's reply counts once.
@@ -177,6 +176,17 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
 11. Unexpected failures are returned as JSON 400 rather than 500.
 12. Production sets `GEMINI_MODEL=gemini-3.5-flash-lite`. The brief's default `gemini-2.5-flash` is still the code
     default, but Google no longer serves it to new API keys, and the lite model answers well inside the 5 s timeout.
+13. **Still unclear → DECLINED.** A guest who is still maybe/unclear after the one clarification, or never answers
+    it by W, "counts as not attending". It is reported as `DECLINED` via the single constant
+    `STATUS_FOR_UNRESOLVED_MAYBE` in [`lib/engine.ts`](lib/engine.ts).
+14. **Stop → DECLINED.** A guest who asks not to be emailed is never emailed again and is reported as `DECLINED`
+    via the single constant `STATUS_FOR_STOP` in [`lib/engine.ts`](lib/engine.ts).
+15. **Escalated VIPs line.** The final report ends with `Escalated VIPs (not counted): ...` when any VIP never
+    replied, even though the ESCALATION emails already tell the host. It is isolated in
+    [`lib/report.ts`](lib/report.ts): set `INCLUDE_ESCALATED_VIPS_LINE = false` to drop it (and update the golden string).
+16. **No upper limit on the RSVP window.** The owner expects closure within 2 hours, but that is not an input rule:
+    a longer window (e.g. [`fixtures/long-window.xlsx`](fixtures/long-window.xlsx), 180 min) runs normally.
+17. **No seat-confirmed emails.** The brief never asks for them, so ATTENDING guests get nothing at close.
 
 ## Architecture
 
@@ -203,7 +213,7 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
 npm install
 cp .env.example .env.local      # optional: GEMINI_API_KEY, KV_* (blank = in-memory store, rules parser)
 npm run dev                      # http://localhost:3000
-npm test                         # 190 vitest tests, no network, PARSER=rules
+npm test                         # 213 vitest tests, no network, PARSER=rules
 npm run build && npm start       # production build
 BASE_URL=http://localhost:3000 npm run test:e2e   # Playwright UI checks (needs a running server)
 npm run smoke -- http://localhost:3000            # end-to-end smoke (also run against production)

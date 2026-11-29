@@ -52,6 +52,7 @@ const STATUS_STYLE: Record<string, string> = {
   YES: "bg-emerald-50 text-emerald-800",
   WAITLISTED: "bg-amber-100 text-amber-900",
   CLARIFYING: "bg-sky-100 text-sky-900",
+  UNRESOLVED: "bg-stone-200 text-stone-700",
   DECLINED: "bg-stone-200 text-stone-700",
   STOPPED: "bg-stone-200 text-stone-700",
   NO_REPLY: "bg-rose-100 text-rose-900",

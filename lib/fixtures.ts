@@ -58,6 +58,11 @@ export function sampleSpec(
   };
 }
 
+/** A valid event whose RSVP window is longer than the owner's usual 2 hours (180 min). It must run, not 422. */
+export function longWindowSpec(): WorkbookSpec {
+  return sampleSpec({ event: { rsvp_window_minutes: 180 } });
+}
+
 export function templateSpec(): WorkbookSpec {
   return {
     sheets: [
@@ -210,12 +215,6 @@ export const INVALID_CASES: InvalidCase[] = [
     expectError: "rsvp_window_minutes must be a positive integer",
     hostEmailValid: true,
     build: xlsx(sampleSpec({ event: { rsvp_window_minutes: 7.5 } }), "bad-window.xlsx"),
-  },
-  {
-    key: "window-over-120",
-    expectError: "rsvp_window_minutes must be 120 or less",
-    hostEmailValid: true,
-    build: xlsx(sampleSpec({ event: { rsvp_window_minutes: 180 } }), "window-180.xlsx"),
   },
   {
     key: "invalid-vip",

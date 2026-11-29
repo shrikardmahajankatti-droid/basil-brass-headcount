@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { subjects, prefix, inviteBody, waitlistBody, inputErrorBody } from "@/lib/strings";
-import { buildFinalReport, REPORT_LINE_RE } from "@/lib/report";
+import { buildFinalReport, escalatedVipsLine, INCLUDE_ESCALATED_VIPS_LINE, REPORT_LINE_RE } from "@/lib/report";
+import { SAMPLE_FINAL_REPORT } from "@/lib/sample-data";
 
 describe("subject contract (exact match)", () => {
   it("prefixes with the event id", () => {
@@ -14,12 +15,17 @@ describe("subject contract (exact match)", () => {
     expect(subjects.reminder("EV-01", "Diwali Dinner", 1)).toBe("[EV-01] Reminder 1: RSVP for Diwali Dinner");
     expect(subjects.reminder("EV-01", "Diwali Dinner", 2)).toBe("[EV-01] Reminder 2: RSVP for Diwali Dinner");
     expect(subjects.clarification("EV-01", "Diwali Dinner")).toBe("[EV-01] Quick clarification: Diwali Dinner");
-    expect(subjects.confirmed("EV-01", "Diwali Dinner")).toBe("[EV-01] Confirmed: Diwali Dinner");
     expect(subjects.waitlisted("EV-01", "Diwali Dinner")).toBe("[EV-01] Waitlisted: Diwali Dinner");
     expect(subjects.escalation("EV-01", "G004")).toBe("[EV-01] ESCALATION [G004]");
     expect(subjects.final("EV-01")).toBe("[EV-01] Final headcount");
     expect(subjects.inputError("EV-01")).toBe("[EV-01] Input error: guest list not processed");
     expect(subjects.inputError("")).toBe("[NO-EVENT-ID] Input error: guest list not processed");
+  });
+
+  it("has no seat-confirmed subject (attending guests get no email at close)", () => {
+    expect(Object.keys(subjects).sort()).toEqual(
+      ["clarification", "escalation", "final", "inputError", "invite", "reminder", "waitlisted"],
+    );
   });
 
   it("invite body asks the three questions", () => {
@@ -76,6 +82,23 @@ describe("final headcount report", () => {
     expect(report).toBe(
       ["G001 | ATTENDING | 1", "G002 | NO_REPLY | 0", "", "Total headcount: 1", "Dietary requirements:", "none"].join("\n"),
     );
+  });
+
+  it("isolates the 'Escalated VIPs' line so it can be dropped in one line", () => {
+    expect(INCLUDE_ESCALATED_VIPS_LINE).toBe(true);
+    expect(escalatedVipsLine(["G004"])).toBe("Escalated VIPs (not counted): G004");
+    expect(escalatedVipsLine([])).toBeNull();
+    // Golden sample: the line is the last line, and removing it leaves the rest byte-for-byte intact.
+    const lines = SAMPLE_FINAL_REPORT.split("\n");
+    expect(lines[lines.length - 1]).toBe(escalatedVipsLine(["G004"]));
+    const rows = [
+      { id: "G001", status: "ATTENDING" as const, party: 1, dietary: [], escalated: false },
+      { id: "G004", status: "NO_REPLY" as const, party: 0, dietary: [], escalated: true },
+    ];
+    expect(buildFinalReport(rows, { includeEscalatedVipsLine: false })).toBe(
+      ["G001 | ATTENDING | 1", "G004 | NO_REPLY | 0", "", "Total headcount: 1", "Dietary requirements:", "none"].join("\n"),
+    );
+    expect(buildFinalReport(rows)).toBe(buildFinalReport(rows, { includeEscalatedVipsLine: false }) + "\nEscalated VIPs (not counted): G004");
   });
 
   it("every guest line matches the line regex", () => {

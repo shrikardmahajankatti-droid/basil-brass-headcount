@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseRosterFile, parseRosterJson } from "@/lib/roster";
-import { buildXlsx, sampleSpec, INVALID_CASES, SAMPLE_EVENT, SAMPLE_GUESTS } from "@/lib/fixtures";
+import { buildXlsx, sampleSpec, longWindowSpec, INVALID_CASES, SAMPLE_EVENT, SAMPLE_GUESTS } from "@/lib/fixtures";
 import type { RosterResult } from "@/lib/types";
 
 function expectOk(r: RosterResult) {
@@ -95,6 +95,15 @@ describe("roster: valid input", () => {
     expect(r.guests[0].vip).toBe(expected);
   });
 
+  it("accepts any positive RSVP window, including more than 120 minutes", async () => {
+    const roster = expectOk(await parseRosterFile(await buildXlsx(longWindowSpec()), "long-window.xlsx"));
+    expect(roster.event.rsvp_window_minutes).toBe(180);
+    for (const w of [121, 1440, 10_080]) {
+      const r = expectOk(parseRosterJson({ guests: SAMPLE_GUESTS, event: { ...SAMPLE_EVENT, rsvp_window_minutes: w } }));
+      expect(r.event.rsvp_window_minutes).toBe(w);
+    }
+  });
+
   it("accepts the JSON form", () => {
     const r = expectOk(parseRosterJson({ guests: SAMPLE_GUESTS, event: SAMPLE_EVENT }));
     expect(r.guests).toHaveLength(9);
@@ -130,7 +139,7 @@ describe("roster: errors", () => {
           name: "Event",
           rows: [
             ["event_id", "event_name", "venue_capacity", "host_email", "reminder_gap_minutes", "rsvp_window_minutes"],
-            ["", "Gala", "ten", "host@example.com", -5, 150],
+            ["", "Gala", "ten", "host@example.com", -5, 0],
           ],
         },
       ],
@@ -147,7 +156,7 @@ describe("roster: errors", () => {
       "missing event_id",
       "venue_capacity must be a positive integer",
       "reminder_gap_minutes must be a positive integer",
-      "rsvp_window_minutes must be 120 or less",
+      "rsvp_window_minutes must be a positive integer",
     ]) {
       expect(text).toContain(needle);
     }

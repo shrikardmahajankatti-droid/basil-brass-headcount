@@ -10,7 +10,6 @@ export const subjects = {
   invite: (eventId: string, eventName: string) => `${prefix(eventId)}RSVP: ${eventName}`,
   reminder: (eventId: string, eventName: string, n: 1 | 2) => `${prefix(eventId)}Reminder ${n}: RSVP for ${eventName}`,
   clarification: (eventId: string, eventName: string) => `${prefix(eventId)}Quick clarification: ${eventName}`,
-  confirmed: (eventId: string, eventName: string) => `${prefix(eventId)}Confirmed: ${eventName}`,
   waitlisted: (eventId: string, eventName: string) => `${prefix(eventId)}Waitlisted: ${eventName}`,
   escalation: (eventId: string, guestId: string) => `${prefix(eventId)}ESCALATION [${guestId}]`,
   final: (eventId: string) => `${prefix(eventId)}Final headcount`,
@@ -58,18 +57,6 @@ export function clarificationBody(name: string, eventName: string): string {
     "",
     `Thanks for your reply about ${eventName}. We couldn't tell for sure whether you're coming.`,
     "Could you reply with a clear yes or no, how many people you're bringing, and any dietary requirements?",
-    "",
-    SIGN_OFF,
-  ].join("\n");
-}
-
-export function confirmedBody(name: string, eventName: string, party: number, dietary: string[]): string {
-  const diet = dietary.length > 0 ? `Dietary notes we have: ${dietary.join(", ")}.` : "No dietary requirements noted.";
-  return [
-    `Hi ${name},`,
-    "",
-    `Your place at ${eventName} is confirmed for a party of ${party}.`,
-    diet,
     "",
     SIGN_OFF,
   ].join("\n");

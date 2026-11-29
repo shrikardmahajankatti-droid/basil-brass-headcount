@@ -57,7 +57,6 @@ Prefix `[<event_id>] ` (or `[NO-EVENT-ID] `). Subjects:
 | invite | `[EV-01] RSVP: <event_name>` |
 | reminder | `[EV-01] Reminder <n>: RSVP for <event_name>` (n = 1, 2) |
 | clarification | `[EV-01] Quick clarification: <event_name>` |
-| confirmed | `[EV-01] Confirmed: <event_name>` |
 | waitlisted | `[EV-01] Waitlisted: <event_name>` (body contains `You are on the waitlist`) |
 | escalation | `[EV-01] ESCALATION [G004]` (to host, one per silent VIP) |
 | final | `[EV-01] Final headcount` (exactly one, to host) |
@@ -65,19 +64,27 @@ Prefix `[<event_id>] ` (or `[NO-EVENT-ID] `). Subjects:
 
 Final headcount body: one `${id} | ${STATUS} | ${n}` line per guest in input order, blank line,
 `Total headcount: N`, `Dietary requirements:`, one `label: count` line per label A→Z (ATTENDING parties only) or
-`none`, then `Escalated VIPs (not counted): G004, ...` only if any. `\n` line endings, no trailing newline.
+`none`, then `Escalated VIPs (not counted): G004, ...` only if any (judgment call, see Decisions 15). `\n` line
+endings, no trailing newline.
+
+## Input validation (lib/roster.ts)
+`venue_capacity`, `reminder_gap_minutes` and `rsvp_window_minutes` must each be a positive integer. There is no
+upper bound on the window: the owner's "closure within 2 hours" is an expectation, not an input rule, so a
+180- or 1440-minute window runs normally.
 
 ## Engine rules (lib/engine.ts) — acceptance criteria
 `simulate(roster, replies, untilMinute)` is pure and deterministic. W = window, G = gap.
 - t=0: exactly one invite per guest.
 - Reminders at G and 2G only when t < W, guest never replied, not declined/stopped. Max 2.
-- Reply intents: declined → final, no more email. stop → final, no more email, reported DECLINED.
-  maybe/unclear → first time: one clarification immediately; second time → DECLINED (final). attending →
+- Reply intents: declined → final, no more email. stop → final, no more email, reported as `STATUS_FOR_STOP`
+  (DECLINED). maybe/unclear → first time: one clarification immediately; second time → final, reported as
+  `STATUS_FOR_UNRESOLVED_MAYBE` (DECLINED), as is no answer by W. attending →
   record plus_ones, dietary, replyMinute (first attending minute); later valid replies update plus_ones/dietary.
 - Replies after W are logged as late and ignored. Unknown guest → 404 JSON.
 - Close at W: seat VIPs first then non-VIPs, each by replyMinute then input order; a party is seated only if
-  it fits whole, otherwise WAITLISTED and allocation continues. Then Confirmed/Waitlisted emails, then one
-  ESCALATION per silent VIP, then exactly one Final headcount. Nothing is confirmed before close.
+  it fits whole, otherwise WAITLISTED and allocation continues. Then a Waitlisted email to each WAITLISTED guest
+  (ATTENDING guests get **no** email at close), then one ESCALATION to the host per VIP who never replied, then
+  exactly one Final headcount. No seat emails before close.
 - Outbox writer throws if a recipient is not a guest or the host.
 
 ## Testing Strategy
@@ -99,7 +106,7 @@ Playwright screenshot check of the UI, `scripts/smoke.ts` against production.
    as the live clock advances.
 3. A stateful reply posted after the event has closed (or with `at_minute` > W) is stored as **late** and ignored
    (200, `ignored: "late"`). `at_minute` < virtualNow → 400.
-4. A second maybe/unclear is final DECLINED; later replies from that guest are ignored.
+4. A second maybe/unclear is final; later replies from that guest are ignored (reported per Decision 13).
 5. A maybe/unclear from a guest who previously said yes (no clarification sent yet) triggers the one clarification
    and removes the provisional yes until they confirm again.
 6. Dietary counts are per ATTENDING party (a label mentioned by a party counts once for that party).
@@ -111,3 +118,13 @@ Playwright screenshot check of the UI, `scripts/smoke.ts` against production.
 10. Unexpected exceptions are caught and returned as JSON 400 (never 500).
 11. `/api/simulate` replies default `at_minute` to 0 (processed in the order given).
 12. Speed `?speed=` accepts 0–6000 (0 freezes the real-time clock so only `/advance` moves it).
+13. Judgment call: a guest still maybe/unclear after their one clarification (or with no answer by W) "counts as
+    not attending" and is reported DECLINED, via `STATUS_FOR_UNRESOLVED_MAYBE` in `lib/engine.ts` (one line to flip).
+14. Judgment call: a guest who asks to be left alone is reported DECLINED, via `STATUS_FOR_STOP` in `lib/engine.ts`.
+15. Judgment call: the final report keeps an `Escalated VIPs (not counted): ...` line. It is isolated in
+    `lib/report.ts` (`INCLUDE_ESCALATED_VIPS_LINE`, `escalatedVipsLine`) and covered by the golden test.
+
+## Corrections applied after the first build (2026-11-29)
+- No upper limit on `rsvp_window_minutes` (was "≤ 120"); the former `window-over-120` invalid fixture is now the
+  valid `fixtures/long-window.xlsx` (W = 180).
+- No seat-confirmed email: the `Confirmed` subject is removed; ATTENDING guests get nothing at close.

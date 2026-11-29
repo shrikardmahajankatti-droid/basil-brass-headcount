@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { simulate, resolveGuest, GuestNotFoundError } from "@/lib/engine";
+import { simulate, resolveGuest, GuestNotFoundError, STATUS_FOR_UNRESOLVED_MAYBE, STATUS_FOR_STOP } from "@/lib/engine";
 import { OutboxWriter, RecipientNotAllowedError } from "@/lib/outbox";
 import { parseRules } from "@/lib/parse/rules";
 import { REPORT_LINE_RE } from "@/lib/report";
@@ -116,12 +116,13 @@ describe("rule 2: reminders", () => {
   it("no reminders after any reply (even an unclear one)", () => {
     const res = simulate(makeRoster([{ id: "G001" }, { id: "G002" }]), [r("G001", "maybe", 1), r("G002", "yes", 14)], 45);
     expect(kinds(res.outbox, "G001")).toEqual(["invite", "clarification"]);
-    expect(kinds(res.outbox, "G002")).toEqual(["invite", "confirmed"]);
+    expect(kinds(res.outbox, "G002")).toEqual(["invite"]);
   });
 
   it("a reply in the same minute as a reminder arrives after it (outbox stays append-only)", () => {
     const res = simulate(makeRoster([{ id: "G001" }]), [r("G001", "yes", 15)], 45);
-    expect(kinds(res.outbox, "G001")).toEqual(["invite", "reminder", "confirmed"]);
+    expect(kinds(res.outbox, "G001")).toEqual(["invite", "reminder"]);
+    expect(res.finalReport).toContain("G001 | ATTENDING | 1");
   });
 });
 
@@ -129,6 +130,7 @@ describe("rule 3: decliners", () => {
   it("get no email after declining and nothing at close", () => {
     const res = simulate(makeRoster([{ id: "G001" }]), [r("G001", "Sorry, can't make it", 3), r("G001", "Actually yes!", 10)], 45);
     expect(kinds(res.outbox, "G001")).toEqual(["invite"]);
+    expect(res.outbox.filter((e) => e.minute === 45 && e.guest_id === "G001")).toHaveLength(0);
     expect(res.guests[0].status).toBe("DECLINED");
     expect(res.finalReport).toContain("G001 | DECLINED | 0");
   });
@@ -172,8 +174,25 @@ describe("rule 5: maybe / clarification", () => {
 
   it("a clear yes after the clarification gives ATTENDING", () => {
     const res = simulate(makeRoster([{ id: "G001" }]), [r("G001", "maybe", 1), r("G001", "yes, with my wife", 5)], 45);
-    expect(kinds(res.outbox, "G001")).toEqual(["invite", "clarification", "confirmed"]);
+    expect(kinds(res.outbox, "G001")).toEqual(["invite", "clarification"]);
     expect(res.finalReport).toContain("G001 | ATTENDING | 2");
+  });
+});
+
+describe("judgment-call statuses (one constant each)", () => {
+  it("still-unclear guests and stop requests are reported via their named constants (currently DECLINED)", () => {
+    expect(STATUS_FOR_UNRESOLVED_MAYBE).toBe("DECLINED");
+    expect(STATUS_FOR_STOP).toBe("DECLINED");
+    const res = simulate(
+      makeRoster([{ id: "G001" }, { id: "G002" }, { id: "G003", vip: true }]),
+      [r("G001", "maybe", 1), r("G001", "not sure", 2), r("G002", "unsubscribe", 1), r("G003", "maybe", 3)],
+      45,
+    );
+    expect(res.finalReport).toContain(`G001 | ${STATUS_FOR_UNRESOLVED_MAYBE} | 0`);
+    expect(res.finalReport).toContain(`G002 | ${STATUS_FOR_STOP} | 0`);
+    expect(res.finalReport).toContain(`G003 | ${STATUS_FOR_UNRESOLVED_MAYBE} | 0`);
+    // A VIP who replied (even unclearly) is never escalated, whatever the constant says.
+    expect(res.outbox.filter((e) => e.kind === "escalation")).toHaveLength(0);
   });
 });
 
@@ -238,9 +257,23 @@ describe("rule 7: seat allocation", () => {
     expect(res.finalReport).toContain("Total headcount: 4");
   });
 
-  it("no seat confirmations go out before close", () => {
+  it("no seat emails go out before close", () => {
     const res = simulate(sampleRoster(), sampleReplies(), 44);
-    expect(res.outbox.filter((e) => e.kind === "confirmed" || e.kind === "waitlisted")).toHaveLength(0);
+    expect(res.outbox.filter((e) => e.kind === "waitlisted")).toHaveLength(0);
+  });
+
+  it("at close, ATTENDING guests get no email; only waitlist, escalation and final go out", () => {
+    const res = simulate(sampleRoster(), sampleReplies(), 45);
+    const attending = res.guests.filter((g) => g.status === "ATTENDING").map((g) => g.id);
+    expect(attending).toEqual(["G001", "G006", "G007"]);
+    const atClose = res.outbox.filter((e) => e.minute === 45);
+    for (const id of attending) expect(atClose.filter((e) => e.guest_id === id && e.kind !== "escalation")).toHaveLength(0);
+    expect(atClose.map((e) => e.subject)).toEqual([
+      "[EV-01] Waitlisted: Basil & Brass Diwali Dinner",
+      "[EV-01] ESCALATION [G004]",
+      "[EV-01] Final headcount",
+    ]);
+    expect(res.outbox.some((e) => e.subject.includes("Confirmed"))).toBe(false);
   });
 });
 
@@ -255,8 +288,6 @@ describe("rule 8: waitlist email", () => {
       expect(mails[0].subject).toBe("[EV-01] Waitlisted: Basil & Brass Diwali Dinner");
       expect(mails[0].body).toContain("You are on the waitlist");
     }
-    const confirmed = res.outbox.filter((e) => e.kind === "confirmed").map((e) => e.guest_id);
-    expect(confirmed).toEqual(["G001", "G006", "G007"]);
   });
 });
 
@@ -302,7 +333,8 @@ describe("rule 11: subjects and recipients", () => {
   it("every subject starts with the event prefix and every recipient is a guest or the host", () => {
     const res = simulate(sampleRoster(), sampleReplies(), 45);
     const allowed = new Set([SAMPLE_EVENT.host_email, ...SAMPLE_GUESTS.map((g) => g.email)]);
-    expect(res.outbox.length).toBeGreaterThan(20);
+    // 9 invites + 4 reminders (G004, G009 x2) + 2 clarifications + 1 waitlisted + 1 escalation + 1 final
+    expect(res.outbox).toHaveLength(18);
     for (const e of res.outbox) {
       expect(e.subject.startsWith("[EV-01] ")).toBe(true);
       expect(allowed.has(e.to)).toBe(true);
@@ -353,7 +385,7 @@ describe("guest view", () => {
   it("reports party, dietary and emails sent", () => {
     const res = simulate(sampleRoster(), sampleReplies(), 45);
     const g1 = res.guests.find((g) => g.id === "G001");
-    expect(g1).toMatchObject({ status: "ATTENDING", party: 2, dietary: ["vegan"], vip: true, emailsSent: 2 });
+    expect(g1).toMatchObject({ status: "ATTENDING", party: 2, dietary: ["vegan"], vip: true, emailsSent: 1 });
     const g4 = res.guests.find((g) => g.id === "G004");
     expect(g4).toMatchObject({ status: "NO_REPLY", party: 0, emailsSent: 3 });
   });
