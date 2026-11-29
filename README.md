@@ -175,6 +175,8 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
 9. `/api/simulate` replies default to `at_minute: 0` and are processed in the order given.
 10. `?speed=` accepts 0–6000 virtual minutes per real minute; 0 freezes the live clock (buttons/`advance` only).
 11. Unexpected failures are returned as JSON 400 rather than 500.
+12. Production sets `GEMINI_MODEL=gemini-3.5-flash-lite`. The brief's default `gemini-2.5-flash` is still the code
+    default, but Google no longer serves it to new API keys, and the lite model answers well inside the 5 s timeout.
 
 ## Architecture
 
