@@ -477,6 +477,11 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
 59. **How it works card.** The left rail shows the steps from upload to Final headcount (8 in live mode, 6 in demo)
     and highlights the current one from the real event state: confirm, replies arriving, approval waiting, final held,
     done. Presentation only.
+60. **Collapsible sidebar.** The button next to the logo hides or shows the left sidebar (upload, clock, steps,
+    actions); the main area then takes the full width. The choice is remembered in this browser only.
+61. **One Rules page.** `/rules` (the Rules button in the header, or "How each rule works" on the Rule checks card)
+    lists the timeline, reply handling, closing order, exact subjects, bad-file handling, every rule check and the
+    live-mode extras. Subjects and dietary labels are read from the same modules the engine uses.
 
 ## Architecture
 

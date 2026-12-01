@@ -1,8 +1,9 @@
 /** Compact pass/fail chips for the live rule checks (same checks and test ids as the former scoreboard). */
+import Link from "next/link";
 import { Check, Clock3, X } from "lucide-react";
 import type { CheckResult, RuleCheck } from "@/app/_dashboard/checks";
 
-const SHORT: Record<string, string> = {
+export const RULE_SHORT: Record<string, string> = {
   "one-invite": "1 invite each",
   "max-reminders": "≤ 2 reminders",
   "no-reminder-after-reply": "No reminder after reply",
@@ -35,10 +36,15 @@ export function RulesStrip({ checks }: { checks: RuleCheck[] }) {
         <h2 id="checks-h" className="text-xs font-semibold uppercase tracking-wider text-slate-600">
           Rule checks
         </h2>
+        <span className="flex items-baseline gap-3">
+        <Link href="/rules" data-testid="rules-link-checks" className="text-xs font-medium text-basil-700 underline underline-offset-2 hover:text-basil-800">
+          How each rule works
+        </Link>
         <span data-testid="checks-summary" className="text-xs font-semibold tabular-nums">
           <span className="text-basil-700">{passed} passed</span>
           {failed > 0 && <span className="text-rose-700"> · {failed} failed</span>}
           {waiting > 0 && <span className="text-slate-600"> · {waiting} waiting</span>}
+        </span>
         </span>
       </div>
       <ul className="flex flex-wrap gap-1.5">
@@ -54,7 +60,7 @@ export function RulesStrip({ checks }: { checks: RuleCheck[] }) {
               className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ${s.cls}`}
             >
               <Icon aria-hidden className="h-3 w-3" />
-              {SHORT[c.id] ?? c.rule}
+              {RULE_SHORT[c.id] ?? c.rule}
               <span className="sr-only">
                 {" "}
                 {s.label}: {c.rule}. {c.detail}

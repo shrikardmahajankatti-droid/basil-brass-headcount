@@ -207,3 +207,32 @@ test.describe("how it works (demo)", () => {
     await expect(card.locator('[data-state="done"]')).toHaveCount(6);
   });
 });
+
+test.describe("sidebar and rules page", () => {
+  test("the sidebar closes and opens, and the choice is remembered", async ({ page }) => {
+    await loadSampleManual(page);
+    const toggle = page.getByTestId("sidebar-toggle");
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await toggle.click();
+    await expect(page.getByRole("complementary", { name: "Controls" })).toBeHidden();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(page.getByTestId("guests")).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole("complementary", { name: "Controls" })).toBeHidden();
+    await page.getByTestId("sidebar-toggle").click();
+    await expect(page.getByTestId("dropzone")).toBeVisible();
+  });
+
+  test("Rules lists every rule and check in one place, and links back", async ({ page }) => {
+    await page.goto("/");
+    await page.getByTestId("rules-link").click();
+    await expect(page).toHaveURL(/\/rules$/);
+    const rules = page.getByTestId("rules-page");
+    await expect(rules.getByRole("heading", { name: "Rules", level: 1 })).toBeVisible();
+    await expect(rules).toContainText("[EV-01] Final headcount");
+    await expect(rules).toContainText("Stop wins over everything");
+    await expect(page.getByTestId("rule-row")).toHaveCount(14);
+    await page.getByTestId("rules-back").click();
+    await expect(page.getByText("Start an event")).toBeVisible();
+  });
+});

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Clock3, Download, FastForward, FileSpreadsheet, ListChecks, MessageSquareText, Play, Plus, ScrollText, SkipForward, Upload } from "lucide-react";
+import { BookOpen, Clock3, Download, FastForward, FileSpreadsheet, ListChecks, MessageSquareText, PanelLeftClose, PanelLeftOpen, Play, Plus, ScrollText, SkipForward, Upload } from "lucide-react";
 import { SAMPLE_REPLIES } from "@/lib/sample-data";
 import type { Email, ParsedReply } from "@/lib/types";
 import { ruleChecks, summarise, type EventState } from "@/app/_dashboard/checks";
@@ -61,6 +61,19 @@ export default function Home() {
   const [tab, setTab] = useState<ResultTab>("outbox");
   const [selectedGuest, setSelectedGuest] = useState<string | null>(null);
   const [storageWarning, setStorageWarning] = useState(false);
+  // Left sidebar open/closed; remembered per browser (a convenience only, so storage errors are ignored).
+  const [railOpen, setRailOpen] = useState(true);
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem("bb-rail") === "closed") setRailOpen(false);
+    } catch {}
+  }, []);
+  const toggleRail = (open: boolean) => {
+    setRailOpen(open);
+    try {
+      window.localStorage.setItem("bb-rail", open ? "open" : "closed");
+    } catch {}
+  };
   const demoCancel = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -369,7 +382,10 @@ export default function Home() {
     setCurrentFile({ name: f.name, size: f.size });
     void upload(f, f.name);
   };
-  const focusDropzone = () => document.querySelector<HTMLElement>('[data-testid="dropzone"]')?.focus();
+  const focusDropzone = () => {
+    if (!railOpen) toggleRail(true);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-testid="dropzone"]')?.focus());
+  };
 
   return (
     <div className="min-h-screen">
@@ -393,6 +409,25 @@ export default function Home() {
             <h1 className="text-base font-semibold tracking-tight text-slate-900 sm:text-lg">
               Basil <span className="text-brass-600">&amp;</span> Brass Headcount
             </h1>
+          </Link>
+          <button
+            type="button"
+            data-testid="sidebar-toggle"
+            aria-controls="controls-rail"
+            aria-expanded={railOpen}
+            aria-label={railOpen ? "Hide sidebar" : "Show sidebar"}
+            title={railOpen ? "Hide sidebar" : "Show sidebar"}
+            onClick={() => toggleRail(!railOpen)}
+            className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 text-slate-700 transition-colors hover:bg-slate-100"
+          >
+            {railOpen ? <PanelLeftClose aria-hidden className="h-4 w-4" /> : <PanelLeftOpen aria-hidden className="h-4 w-4" />}
+          </button>
+          <Link
+            href="/rules"
+            data-testid="rules-link"
+            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-slate-200 px-3 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-100"
+          >
+            <BookOpen aria-hidden className="h-4 w-4" /> Rules
           </Link>
           {valid && (
             <span className="inline-flex max-w-full items-center gap-2 rounded-full border border-slate-200 bg-slate-50 py-1 pl-3 pr-1 text-sm">
@@ -436,9 +471,9 @@ export default function Home() {
         </div>
       )}
 
-      <div className="mx-auto grid max-w-[1440px] gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[320px_minmax(0,1fr)]">
+      <div className={`mx-auto grid max-w-[1440px] gap-6 px-4 py-6 sm:px-6 ${railOpen ? "lg:grid-cols-[320px_minmax(0,1fr)]" : ""}`}>
         {/* Left rail */}
-        <aside aria-label="Controls" className="space-y-4 lg:sticky lg:top-[76px] lg:max-h-[calc(100vh-96px)] lg:self-start lg:overflow-y-auto lg:pb-2">
+        <aside id="controls-rail" aria-label="Controls" hidden={!railOpen} className="space-y-4 lg:sticky lg:top-[76px] lg:max-h-[calc(100vh-96px)] lg:self-start lg:overflow-y-auto lg:pb-2">
           <Card label="Upload guest list">
             <CardTitle id="upload-h">
               <span className="inline-flex items-center gap-1.5">
