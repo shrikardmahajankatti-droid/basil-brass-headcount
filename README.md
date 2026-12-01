@@ -36,11 +36,17 @@ idempotent and the final email can only ever be produced once.
 
 ## Live email mode (optional, off unless `RESEND_API_KEY` is set)
 
+Live mode runs on a **separate Vercel project, https://basil-brass-live.vercel.app**, built from the same `main` branch.
+The graded URL (https://basil-brass-headcount-nine.vercel.app) never gets these env vars, so it always stays in demo mode.
+
 With `RESEND_API_KEY` unset the app is exactly the demo above (pinned by `tests/demo-golden.test.ts`). With it set,
 every upload becomes a **live run**: the same engine decides every email, and [Resend](https://resend.com) delivers
 it to real inboxes. Guests reply by email and the host approves each reply before anything changes.
 
-**Environment** (Vercel → Settings → Environment Variables; see [`.env.example`](.env.example)):
+**Environment** (Vercel → project `basil-brass-live` → Settings → Environment Variables; see [`.env.example`](.env.example)).
+Resend must also be set up to **receive** mail for the `RESEND_FROM` domain (receiving enabled plus its MX record), or
+guest replies never reach the webhook. The API key needs full access, because sending-only keys cannot read received
+emails:
 
 | Variable | Purpose |
 |---|---|
@@ -76,7 +82,7 @@ it to real inboxes. Guests reply by email and the host approves each reply befor
 call `POST /api/cron/tick` every minute. Vercel Hobby cron only runs once a day, so use a free external scheduler:
 
 1. Create an account at [cron-job.org](https://cron-job.org) → *Create cronjob*.
-2. URL `https://basil-brass-headcount-nine.vercel.app/api/cron/tick`, schedule *every 1 minute*.
+2. URL `https://basil-brass-live.vercel.app/api/cron/tick`, schedule *every 1 minute*.
 3. *Advanced* → Request method **POST**, add header `Authorization` = `Bearer <your CRON_SECRET>`.
 4. Save, then use *Test run* to check it answers `200 {"ok":true,...}` (401 means the header is wrong).
 
