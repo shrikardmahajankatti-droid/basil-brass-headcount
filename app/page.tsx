@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Clock3, Download, FastForward, FileSpreadsheet, ListChecks, MessageSquareText, Play, Plus, ScrollText, SkipForward, Upload } from "lucide-react";
 import { SAMPLE_REPLIES } from "@/lib/sample-data";
@@ -337,14 +338,25 @@ export default function Home() {
     <div className="min-h-screen">
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-2">
+          {/* Full reload to a fresh home page (clears ?run and client state); live runs live on in Redis (?run= reopens). */}
+          <Link
+            href="/"
+            prefetch={false}
+            aria-label="Basil & Brass Headcount: reload home"
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; // let new-tab clicks behave normally
+              e.preventDefault();
+              window.location.assign("/");
+            }}
+            className="-mx-1.5 flex cursor-pointer items-center gap-2 rounded-xl px-1.5 py-1 transition-colors hover:bg-slate-100"
+          >
             <span aria-hidden className="inline-flex h-9 w-9 shrink-0 items-center justify-center whitespace-nowrap rounded-xl bg-basil-600 text-xs font-bold tracking-tight text-white">
               B<span className="text-brass-200">&amp;</span>B
             </span>
             <h1 className="text-base font-semibold tracking-tight text-slate-900 sm:text-lg">
               Basil <span className="text-brass-600">&amp;</span> Brass Headcount
             </h1>
-          </div>
+          </Link>
           {valid && (
             <span className="inline-flex max-w-full items-center gap-2 rounded-full border border-slate-200 bg-slate-50 py-1 pl-3 pr-1 text-sm">
               <span className="font-mono text-xs text-slate-600">{state.eventId}</span>
@@ -423,12 +435,27 @@ export default function Home() {
             </CardTitle>
             {valid ? (
               <>
-                <div className="text-2xl font-semibold tabular-nums text-slate-900">
-                  Minute <span data-testid="virtual-now">{state.virtualNow}</span>
-                  <span className="text-slate-500"> / {W}</span>
+                <div className="flex items-end justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-medium uppercase tracking-wider text-slate-600">Minute</div>
+                    <div className="text-5xl font-bold leading-none tabular-nums text-slate-900">
+                      <span data-testid="virtual-now">{state.virtualNow}</span>
+                      <span className="text-2xl font-semibold text-slate-500"> / {W}</span>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    {state.status === "closed" ? (
+                      <div className="rounded-lg bg-slate-800 px-2 py-1 text-sm font-semibold text-white">Closed</div>
+                    ) : (
+                      <>
+                        <div className="text-2xl font-semibold leading-none tabular-nums text-basil-700">{Math.max(0, W - state.virtualNow)}</div>
+                        <div className="text-xs text-slate-600">min left</div>
+                      </>
+                    )}
+                  </div>
                 </div>
                 <div
-                  className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100"
+                  className="mt-3 h-3 overflow-hidden rounded-full bg-slate-100"
                   role="progressbar"
                   aria-label="RSVP window"
                   aria-valuemin={0}

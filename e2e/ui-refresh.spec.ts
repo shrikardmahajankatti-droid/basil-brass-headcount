@@ -170,3 +170,24 @@ test.describe("guest drawer", () => {
     await expect(page.getByTestId("sidebar")).toContainText("attending");
   });
 });
+
+test.describe("brand link", () => {
+  test("clicking the logo reloads a fresh home page: URL is / and the empty state shows", async ({ page }) => {
+    await loadSampleManual(page);
+    await page.getByTestId("guest-G001").click();
+    await expect(page).toHaveURL(/\?run=.*guest=G001/);
+    await page.keyboard.press("Escape");
+    const brand = page.getByRole("link", { name: "Basil & Brass Headcount: reload home" });
+    await expect(brand).toHaveAttribute("href", "/");
+    await Promise.all([page.waitForEvent("load"), brand.click()]);
+    expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe("/");
+    await expect(page.getByText("Start an event")).toBeVisible();
+    await expect(page.getByTestId("guests")).toHaveCount(0);
+  });
+
+  test("the brand link is keyboard reachable", async ({ page }) => {
+    await page.goto("/");
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("link", { name: "Basil & Brass Headcount: reload home" })).toBeFocused();
+  });
+});

@@ -446,6 +446,13 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
     model and icon set, which does not fit a timeline; new outbox items fade in with `motion` (React Bits' own
     animation library) instead. The demo outbox is now a timeline rather than one preformatted block, with the same
     `To:` / `Subject:` text and the bodies kept in the DOM.
+54. **Brand link = fresh reload.** The top-bar logo and name are one link to `/` (`aria-label` "Basil & Brass
+    Headcount: reload home"). A plain click does `window.location.assign('/')`, a full reload that clears `?run`,
+    `?guest` and all client state (Ctrl/⌘-click still opens a new tab). It is rendered with `next/link`, which outputs a
+    real `<a href="/">` and satisfies Next's lint rule. Leaving a live event loses nothing: its state is in Redis and
+    `?run=<id>` reopens it.
+55. **Bigger clock.** The clock card leads with a large minute counter (`minute / window`), the minutes left, and a
+    thicker progress bar; the `virtual-now` element still holds just the number.
 
 ## Architecture
 
