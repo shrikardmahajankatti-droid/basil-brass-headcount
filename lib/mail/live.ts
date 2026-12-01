@@ -21,7 +21,19 @@ const MAX_SENDS_PER_TICK = 40;
 export function pendingAtClose(): "hold" | "ignore" {
   return process.env.PENDING_AT_CLOSE?.trim().toLowerCase() === "ignore" ? "ignore" : "hold";
 }
-const CLOSE_KINDS = new Set(["waitlisted", "escalation", "final"]);
+/**
+ * HOLD_MAX_MINUTES (default 10): how long replies still pending at close may hold the Final headcount. After that the
+ * final goes out with approved statuses only (a guest whose reply is still pending reads as NO_REPLY).
+ */
+export function holdMaxMinutes(): number {
+  const n = Number(process.env.HOLD_MAX_MINUTES);
+  return Number.isInteger(n) && n > 0 ? n : 10;
+}
+
+/** What a hold keeps back: the final and the waitlist emails, plus escalations only for VIPs whose reply is pending. */
+export interface CloseHold {
+  pendingGuests: Set<string>;
+}
 
 export function isLiveMode(): boolean {
   return !!process.env.RESEND_API_KEY?.trim();
@@ -93,8 +105,8 @@ export async function syncLedger(
   opts: {
     /** Live minute of each guest's first stored inbound reply: later reminders are not sent. */
     repliedAt?: Map<string, number>;
-    /** Hold mode with replies pending at close: waitlist, escalation and final emails are not added yet. */
-    holdClose?: boolean;
+    /** Hold mode with replies pending at close (and not yet expired or released). */
+    holdClose?: CloseHold | null;
   } = {},
 ): Promise<number> {
   const repliedAt = opts.repliedAt ?? new Map<string, number>();
@@ -111,7 +123,10 @@ export async function syncLedger(
     const e = outbox[i];
     const key = keys[i];
     if (ledger[key]) continue;
-    if (opts.holdClose && CLOSE_KINDS.has(e.kind)) continue;
+    if (opts.holdClose) {
+      if (e.kind === "final" || e.kind === "waitlisted") continue;
+      if (e.kind === "escalation" && e.guest_id && opts.holdClose.pendingGuests.has(e.guest_id)) continue;
+    }
     const testAddr = isTestAddress(e.to);
     const permitted = allowed.has(e.to.toLowerCase());
     const replied = e.kind === "reminder" && e.guest_id !== null && (repliedAt.get(e.guest_id) ?? Infinity) <= e.minute;
@@ -283,13 +298,18 @@ export interface LiveStatus {
   /** Ledger state per engine email id, for the outbox view. */
   delivery: Record<number, DeliveryInfo>;
   pendingAtClose: "hold" | "ignore";
-  /** Replies awaiting approval that are holding the close emails (0 = not holding). */
+  /** Replies awaiting approval that are holding the Final headcount (0 = not holding). */
   holdingFinal: number;
+  /** When the held final goes out anyway (epoch ms), or null. */
+  holdUntil: number | null;
   actions: Action[];
   inbound: InboundReply[];
   /** Replies that matched no run (newest 50, all events). */
   unmatched: InboundReply[];
 }
+
+/** Real time the RSVP window closes. */
+export const closeAt = (confirmedAt: number, roster: Roster) => confirmedAt + roster.event.rsvp_window_minutes * 60_000;
 
 /** Pending, on-time replies (they count toward the headcount once approved). */
 export const blockingActions = (actions: Action[]) => actions.filter((a) => a.state === "pending" && !a.late);
@@ -313,6 +333,7 @@ export async function liveStatus(
   ]);
   const finalQueued = Object.values(ledger).some((e) => e.kind === "final");
   const blocking = blockingActions(actions).length;
+  const holding = closed && pendingAtClose() === "hold" && !finalQueued ? blocking : 0;
   const entries = Object.values(ledger);
   const paused = pausedFlag || used >= DAILY_LIMIT;
   const delivery: LiveStatus["delivery"] = {};
@@ -352,7 +373,8 @@ export async function liveStatus(
     failed: entries.filter((e) => e.state === "failed").map((e) => ({ key: e.key, to: e.to, subject: e.subject, error: e.lastError })),
     delivery,
     pendingAtClose: pendingAtClose(),
-    holdingFinal: closed && pendingAtClose() === "hold" && !finalQueued ? blocking : 0,
+    holdingFinal: holding,
+    holdUntil: holding && confirmedAt !== null ? closeAt(confirmedAt, roster) + holdMaxMinutes() * 60_000 : null,
     actions,
     inbound,
     unmatched: unmatched.slice(-50),

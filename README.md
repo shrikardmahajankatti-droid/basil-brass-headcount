@@ -83,6 +83,7 @@ emails:
 | `CRON_SECRET` | Bearer token for `POST /api/cron/tick`. |
 | `KV_REST_API_URL` / `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_*`) | **Required in live mode** (Upstash Redis). Without them an upload fails with a clear 503 and nothing is sent. |
 | `PENDING_AT_CLOSE` | `hold` (default) or `ignore`: what happens to replies still awaiting approval at close. |
+| `HOLD_MAX_MINUTES` | Longest a held Final headcount waits for approvals (default 10). |
 | `STORE_PREFIX` | `live:` on basil-brass-live, so it can share the graded project's Redis database without touching its keys. Unset (the default) keeps the original key names. |
 
 **Flow**
@@ -453,6 +454,19 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
     `?run=<id>` reopens it.
 55. **Bigger clock.** The clock card leads with a large minute counter (`minute / window`), the minutes left, and a
     thicker progress bar; the `virtual-now` element still holds just the number.
+56. **The host always gets exactly one Final headcount** (supersedes the `hold` part of item 40). At close,
+    escalations for silent VIPs go out straight away; a VIP whose reply is still pending approval is not silent, so
+    their escalation waits with the final. Replies still pending at close hold the Final headcount (and the waitlist
+    emails, which depend on seating) for at most `HOLD_MAX_MINUTES` (default 10). The page shows "Final headcount held:
+    N replies awaiting approval. Auto-sends at HH:MM." with a **Send final headcount now** button
+    (`POST /api/events/{runId}/send-final`). When the hold expires or is released, the final uses approved statuses only,
+    so a guest whose reply is still pending reads `NO_REPLY` (format unchanged), and a later approval is recorded as late.
+    The final's ledger key makes it exactly-once across retries, ticks and double clicks.
+57. **Nobody needs to watch the page.** `POST /api/cron/tick` closes events and sends the close emails and the final
+    on its own (tested without any page tick). An external scheduler should call it every minute, because Vercel Hobby
+    cron only runs daily (see "Ticking" above). The missing EV-LIVE1 Final headcount (2026-12-01) was not caused by the
+    app: the ledger shows it sent once at 12:07:55Z by a cron tick and Resend recorded *Sent* and *Delivered*; it went
+    missing after Google's server accepted it.
 
 ## Architecture
 

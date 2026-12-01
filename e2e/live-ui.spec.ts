@@ -50,6 +50,7 @@ function liveState() {
       },
       pendingAtClose: "hold",
       holdingFinal: 0,
+      holdUntil: null,
       actions: [
         {
           actionId: "act-1",
@@ -181,13 +182,15 @@ test("banners: quota paused, replies holding the final, failed sends", async ({ 
     quota: { date: "2026-12-01", used: 100, limit: 100, left: 0, paused: true },
     queued: 4,
     holdingFinal: 1,
+    holdUntil: Date.now() + 8 * 60_000,
     failed: [{ key: `${RUN}:invite:G001:1`, to: "aarav@gmail.com", subject: `[EV-01] RSVP: ${EVENT_NAME}`, error: "service_unavailable: down" }],
   });
   await page.route(`**/api/events/${RUN}/tick`, (route) => route.fulfill({ json: { ok: true, runId: RUN } }));
   await page.route(`**/api/events/${RUN}`, (route) => route.fulfill({ json: state }));
   await page.goto(`/?run=${RUN}`);
   await expect(page.getByTestId("quota-banner")).toHaveText("Daily email quota reached, 4 emails queued, resumes tomorrow");
-  await expect(page.getByTestId("hold-banner")).toHaveText("1 reply needs approval before the final headcount is sent");
+  await expect(page.getByTestId("hold-banner")).toHaveText(/^Final headcount held: 1 reply awaiting approval\. Auto-sends at \d{1,2}:\d{2}( ?[AP]M)?\.$/);
+  await expect(page.getByTestId("send-final-now")).toBeVisible();
   await expect(page.getByTestId("failed-banner")).toContainText("aarav@gmail.com: service_unavailable: down");
   await expect(page.getByTestId("quota-meter")).toHaveText("100/100 today");
 });
@@ -271,4 +274,22 @@ test("confirm panel: over quota needs the acknowledgement before Send is enabled
   await page.getByTestId("confirm-send").click();
   await expect(page.getByTestId("confirm-panel")).toHaveCount(0);
   expect(bodies).toEqual(['{"acknowledgeQuota":true}']);
+});
+
+test("held final: 'Send final headcount now' posts once and the banner clears", async ({ page }) => {
+  const state = liveState();
+  Object.assign(state, { status: "closed", virtualNow: 45 });
+  Object.assign(state.live, { holdingFinal: 1, holdUntil: Date.now() + 5 * 60_000 });
+  let posts = 0;
+  await page.route(`**/api/events/${RUN}/send-final`, async (route) => {
+    posts++;
+    Object.assign(state.live, { holdingFinal: 0, holdUntil: null });
+    await route.fulfill({ json: { ok: true, released: true } });
+  });
+  await page.route(`**/api/events/${RUN}/tick`, (route) => route.fulfill({ json: { ok: true, runId: RUN } }));
+  await page.route(`**/api/events/${RUN}`, (route) => route.fulfill({ json: state }));
+  await page.goto(`/?run=${RUN}`);
+  await page.getByTestId("send-final-now").click();
+  await expect(page.getByTestId("hold-banner")).toHaveCount(0);
+  expect(posts).toBe(1);
 });

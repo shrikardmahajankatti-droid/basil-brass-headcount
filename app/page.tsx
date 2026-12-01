@@ -206,6 +206,22 @@ export default function Home() {
     }
   }
 
+  /** Live: release a held Final headcount (the server makes it exactly-once). */
+  async function sendFinalNow() {
+    if (!runId) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/events/${runId}/send-final`, { method: "POST" });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (data.ok === false) setErrors([data.error ?? `Could not send the final headcount (HTTP ${res.status})`]);
+      await refresh(runId);
+    } catch {
+      setErrors(["Could not reach the server to send the final headcount"]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function sendReply(id: string, guestId: string, text: string): Promise<ReplyResult> {
     const res = await fetch(`/api/events/${id}/replies`, {
       method: "POST",
@@ -669,8 +685,14 @@ export default function Home() {
               {/* Live mode: confirm step and delivery banners (absent in demo mode) */}
               {valid && state.live && !state.live.confirmed && <ConfirmPanel state={state} busy={busy} onConfirm={(ack) => void confirmSend(ack)} />}
               {!!state.live?.holdingFinal && (
-                <div role="status" data-testid="hold-banner" className="rounded-2xl border border-amber-300 bg-amber-50 p-3 text-sm font-medium text-amber-900">
-                  {state.live.holdingFinal} {state.live.holdingFinal === 1 ? "reply needs" : "replies need"} approval before the final headcount is sent
+                <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-3">
+                  <p role="status" data-testid="hold-banner" className="text-sm font-medium text-amber-900">
+                    Final headcount held: {state.live.holdingFinal} {state.live.holdingFinal === 1 ? "reply" : "replies"} awaiting approval.
+                    {state.live.holdUntil && ` Auto-sends at ${new Date(state.live.holdUntil).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`}
+                  </p>
+                  <button type="button" data-testid="send-final-now" disabled={busy} onClick={() => void sendFinalNow()} className={`${buttonDark} ml-auto`}>
+                    Send final headcount now
+                  </button>
                 </div>
               )}
               {state.live?.quota.paused && (

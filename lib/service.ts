@@ -8,7 +8,9 @@ import { handleInboundWebhook, type MappingRun } from "@/lib/mail/inbound";
 import type { Action, InboundReply, LedgerEntry } from "@/lib/mail/live-store";
 import {
   blockingActions,
+  closeAt,
   drainQueue,
+  holdMaxMinutes,
   isLiveMode,
   ledgerKeys,
   liveDeps,
@@ -442,13 +444,38 @@ async function tickRun(run: LiveRun) {
   try {
     const repliedAt = await ensureActions(run);
     const sim = simulate(run.roster, await getStore().getReplies(run.runId), clockOf(run));
-    const holdClose = sim.closed && pendingAtClose() === "hold" && blockingActions(await deps.store.listActions(run.runId)).length > 0;
+    const blocking = blockingActions(await deps.store.listActions(run.runId));
+    // Hold the final while replies await approval, but never past HOLD_MAX_MINUTES or a "Send now".
+    const holdOn =
+      sim.closed &&
+      pendingAtClose() === "hold" &&
+      blocking.length > 0 &&
+      !run.live.finalReleasedAt &&
+      deps.now() < closeAt(run.live.confirmedAt, run.roster) + holdMaxMinutes() * 60_000;
+    const holdClose = holdOn ? { pendingGuests: new Set(blocking.map((a) => a.guestId)) } : null;
     const queued = await syncLedger(run.runId, run.roster, sim.outbox, deps, { repliedAt, holdClose });
     const drained = await drainQueue(run.runId, sim.outbox, deps);
     return { runId: run.runId, queued, ...drained };
   } finally {
     await deps.store.unlock(run.runId, token);
   }
+}
+
+/**
+ * "Send final headcount now": releases a held final (approved statuses only). Idempotent: the final's ledger key
+ * means it is sent once however often this is called.
+ */
+export async function sendFinalNow(runId: string) {
+  const run = await loadLiveRun(runId);
+  if (clockOf(run) < run.roster.event.rsvp_window_minutes) {
+    throw new HttpError(409, "The RSVP window is still open; the final headcount is sent when it closes");
+  }
+  if (!run.live.finalReleasedAt) {
+    run.live.finalReleasedAt = liveDeps().now();
+    await getStore().saveRun(run);
+  }
+  const result = await tickRun(run);
+  return { ok: true, released: true, ...result };
 }
 
 /** Page tick: advances one live run. */

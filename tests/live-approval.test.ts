@@ -260,7 +260,9 @@ describe("close with pending approvals", () => {
     await runTick(runId);
     let s = await state(runId);
     expect(s.status).toBe("closed");
-    expect(transport.sent.some((m) => m.subject === "[EV-01] Final headcount" || m.subject.includes("ESCALATION"))).toBe(false);
+    // Escalations go out at close; only the Final (and the pending VIP's own escalation) wait for the approval.
+    expect(transport.sent.some((m) => m.subject === "[EV-01] Final headcount")).toBe(false);
+    expect(transport.sent.filter((m) => m.subject.includes("ESCALATION")).map((m) => m.subject)).toEqual(["[EV-01] ESCALATION [G004]"]);
     expect(s.live.holdingFinal).toBe(1);
 
     at(50);
@@ -311,5 +313,98 @@ describe("read state", () => {
     expect((await call("nope")).status).toBe(404);
     const after = await state(runId);
     expect([...after.live.inbound, ...after.live.unmatched].some((r) => r.unread)).toBe(false);
+  });
+});
+
+describe("close hardening: the host always gets exactly one Final headcount", () => {
+  const finals = () => transport.sent.filter((m) => m.subject === "[EV-01] Final headcount");
+  const escalations = () => transport.sent.filter((m) => m.subject.includes("ESCALATION")).map((m) => m.subject);
+
+  it("a reply still pending at close holds the final for at most HOLD_MAX_MINUTES, then sends it with that guest as NO_REPLY", async () => {
+    const runId = await liveRun();
+    at(40);
+    await replyFrom("aarav@gmail.com", "Yes, coming"); // VIP G001, never approved
+    at(45);
+    await runTick(runId);
+    let s = await state(runId);
+    expect(finals()).toHaveLength(0);
+    expect(escalations()).toEqual(["[EV-01] ESCALATION [G004]"]); // silent VIP: straight away
+    expect(s.live.holdingFinal).toBe(1);
+    expect(s.live.holdUntil).toBe(T0 + 55 * 60_000); // close (minute 45) + 10 minutes
+
+    at(54);
+    await runTick(runId);
+    expect(finals()).toHaveLength(0);
+
+    at(55);
+    await runTick(runId);
+    await runTick(runId);
+    s = await state(runId);
+    expect(finals()).toHaveLength(1);
+    expect(finals()[0].text).toContain("G001 | NO_REPLY | 0");
+    expect(finals()[0].text).toBe(s.finalReport);
+    expect(escalations()).toEqual(["[EV-01] ESCALATION [G004]", "[EV-01] ESCALATION [G001]"]);
+    expect(s.live.holdingFinal).toBe(0);
+
+    // A late approval is recorded but cannot change or resend the final.
+    await send(runId, (await actionFor(runId, "G001")).actionId, { op: "approve" });
+    await runTick(runId);
+    expect(finals()).toHaveLength(1);
+    expect((await state(runId)).finalReport).toBe(s.finalReport);
+  });
+
+  it("HOLD_MAX_MINUTES is configurable", async () => {
+    process.env.HOLD_MAX_MINUTES = "2";
+    try {
+      const runId = await liveRun();
+      at(40);
+      await replyFrom("aarav@gmail.com", "Yes, coming");
+      at(46);
+      await runTick(runId);
+      expect(finals()).toHaveLength(0);
+      at(47);
+      await runTick(runId);
+      expect(finals()).toHaveLength(1);
+    } finally {
+      delete process.env.HOLD_MAX_MINUTES;
+    }
+  });
+
+  it("'Send final headcount now' sends it exactly once, even on a double click", async () => {
+    const { POST: sendFinal } = await import("@/app/api/events/[runId]/send-final/route");
+    const call = (runId: string) => sendFinal(new Request(`${BASE}/x`, { method: "POST" }), ctx(runId));
+    const runId = await liveRun();
+    at(40);
+    await replyFrom("aarav@gmail.com", "Yes, coming");
+    expect((await call(runId)).status).toBe(409); // not closed yet: nothing to send
+    at(45);
+    await runTick(runId);
+    expect(finals()).toHaveLength(0);
+    at(47);
+    const results = await Promise.all([call(runId), call(runId)]);
+    expect(results.map((r) => r.status)).toEqual([200, 200]);
+    expect((await call(runId)).status).toBe(200);
+    await runTick(runId);
+    expect(finals()).toHaveLength(1);
+    expect(finals()[0].text).toContain("G001 | NO_REPLY | 0");
+    expect((await state(runId)).live.holdingFinal).toBe(0);
+  });
+
+  it("with no browser open, the cron tick alone closes the event and sends exactly one final", async () => {
+    const { POST: cronTick } = await import("@/app/api/cron/tick/route");
+    process.env.CRON_SECRET = "cron-secret";
+    try {
+      const runId = await liveRun();
+      const cron = () => cronTick(new Request(`${BASE}/api/cron/tick`, { method: "POST", headers: { authorization: "Bearer cron-secret" } }));
+      for (const m of [15, 30, 45, 46, 47]) {
+        at(m);
+        expect((await cron()).status).toBe(200);
+      }
+      expect(finals()).toHaveLength(1);
+      expect(escalations()).toEqual(["[EV-01] ESCALATION [G001]", "[EV-01] ESCALATION [G004]"]);
+      expect((await state(runId)).status).toBe("closed");
+    } finally {
+      delete process.env.CRON_SECRET;
+    }
   });
 });
