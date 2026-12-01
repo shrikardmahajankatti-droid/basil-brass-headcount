@@ -14,6 +14,7 @@ import {
   sampleSpec,
   templateSpec,
 } from "../lib/fixtures";
+import { liveSampleSpec } from "../lib/live-sample";
 
 async function main() {
   const root = path.resolve(__dirname, "..", "fixtures");
@@ -23,6 +24,7 @@ async function main() {
   writeFileSync(path.join(root, "sample.xlsx"), await buildXlsx(sampleSpec()));
   writeFileSync(path.join(root, "template.xlsx"), await buildXlsx(templateSpec()));
   writeFileSync(path.join(root, "long-window.xlsx"), await buildXlsx(longWindowSpec()));
+  writeFileSync(path.join(root, "live-test.xlsx"), await buildXlsx(liveSampleSpec()));
   writeFileSync(path.join(root, "sample-replies.json"), JSON.stringify(SAMPLE_REPLIES, null, 2) + "\n");
   writeFileSync(path.join(root, "sample-final.txt"), SAMPLE_FINAL_REPORT);
 

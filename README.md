@@ -56,6 +56,7 @@ emails:
 | `CRON_SECRET` | Bearer token for `POST /api/cron/tick`. |
 | `KV_REST_API_URL` / `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_*`) | **Required in live mode** (Upstash Redis). Without them an upload fails with a clear 503 and nothing is sent. |
 | `PENDING_AT_CLOSE` | `hold` (default) or `ignore`: what happens to replies still awaiting approval at close. |
+| `STORE_PREFIX` | `live:` on basil-brass-live, so it can share the graded project's Redis database without touching its keys. Unset (the default) keeps the original key names. |
 
 **Flow**
 1. **Upload, then confirm.** Nothing is sent until the host clicks *Send invitations* ("Send invitations to N guests?
@@ -77,6 +78,42 @@ emails:
    locked), status or plus-ones. *Reject* discards it. Approving twice never sends twice.
 6. **Close.** Waitlisted, ESCALATION and Final headcount emails are automatic. In `hold` mode they wait until no reply
    is pending ("N replies need approval before the final headcount is sent").
+
+**Delivery status.** Subscribe the same webhook to `email.sent`, `email.delivered`, `email.bounced` and
+`email.delivery_delayed` as well as `email.received`. Each email in the outbox then shows a status chip (queued → sent
+with its Resend id → delivered / bounced / delayed, or "not sent (test address)" / "paused (quota)") and a time; the
+guest table shows each guest's last email, a summary card shows *Sent · Delivered · Bounced*, and a bounced invite
+puts a red flag on that guest so you can fix the address.
+
+### Live test runbook (EV-LIVE1, your own plus-addresses)
+
+In live mode **Load sample event** (and `GET /api/sample`, also [`fixtures/live-test.xlsx`](fixtures/live-test.xlsx))
+gives *Live Email Test*: G001 (VIP) `shrikar_mahajankatti+g1@pg27.mesaschool.co`, G002 `+g2`, G003 `+g3`, G004 (VIP)
+`+g4`, G005 `+g5`, host `+host`; capacity 3, reminders every 10 min, window 40 min. All five invites arrive in your own
+inbox, one per plus-address. Confirm, then reply from each invite, **in this order**, approving each reply on the page:
+
+1. G001: "Yes, coming with my wife, she's vegan"
+2. G002: "maybe", approve it (the clarification goes out in the same thread), then reply to the clarification "yes, vegetarian"
+3. G003: "stop emailing me"
+4. G005: "yes"
+5. G004: stay silent
+
+Expected at minute 40 (the Final headcount email to `+host`, and on the page):
+```
+G001 | ATTENDING | 2
+G002 | ATTENDING | 1
+G003 | DECLINED | 0
+G004 | NO_REPLY | 0
+G005 | WAITLISTED | 0
+
+Total headcount: 3
+Dietary requirements:
+vegan: 1
+vegetarian: 1
+Escalated VIPs (not counted): G004
+```
+plus a separate `[EV-LIVE1] ESCALATION [G004]` to the host. G005 is waitlisted because the seats go G001 (VIP, party 2)
+then G002 (replied before G005). That is about 17 emails including your replies, well inside the 100/day quota.
 
 **Ticking.** The open page ticks its run every 30 s (`POST /api/events/{runId}/tick`). For runs nobody is watching,
 call `POST /api/cron/tick` every minute. Vercel Hobby cron only runs once a day, so use a free external scheduler:
@@ -351,6 +388,26 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
     off), then the request answers JSON 503 `{ ok:false, error:"Storage temporarily unavailable" }`, never a 500.
     One exception: the `RPUSH` that stores a reply is not retried, because a timed-out push may have landed and a
     retry would store the reply twice. Run keys keep their 14-day TTL.
+47. **Addresses are sent as written.** Matching uses the trimmed, lowercased address; the email goes to the address
+    exactly as typed in the sheet (stored as `email_as_written` only when the spelling differs, and only on live runs,
+    so demo responses are byte-identical). Plus-addresses are distinct guests; `+tag` is never stripped. `localhost`
+    joins the reserved test domains; addresses like `dev@localhost` are already rejected by the existing email
+    validation (no TLD), which is unchanged.
+48. **Quota acknowledgement.** If the invites to real addresses exceed today's remaining quota, `confirm` answers 409
+    `needsAcknowledgement` until it is called with `{ acknowledgeQuota: true }`; the page shows the warning and a
+    checkbox. The quota meter counts sent and received separately (`quota:{date}:sent` / `:received`).
+49. **Delivery events.** On each send the Resend email id is indexed (`resendid:{id}`); `email.sent`, `email.delivered`,
+    `email.bounced` and `email.delivery_delayed` on the verified webhook update that email. Arrival order is not
+    guaranteed by Resend, so a status never moves down: `delayed` < `delivered` = `bounced`, first final wins.
+    Resend's docs call `data.email_id` the email's id but do not say in so many words that it equals the id from
+    `POST /emails` (unverified, standard). Unknown ids are acknowledged and ignored.
+50. **Debug block.** Every message in the guest sidebar has a collapsed block with its Message-ID, In-Reply-To,
+    References, Resend id, how a reply was mapped (`in-reply-to` / `references` / `subject+sender` / `unmatched`) and
+    its status.
+51. **Shared Redis, separate data.** `STORE_PREFIX` prefixes every key in both stores; the graded project leaves it
+    unset, so its keys are unchanged (tested). basil-brass-live uses `STORE_PREFIX=live:` on the same database.
+52. **Live sample.** Only in live mode, "Load sample event" and `/api/sample` serve EV-LIVE1 with the owner's
+    plus-addresses; "Run demo script" is hidden there (it drives the demo clock). Demo mode keeps the EV-01 sample.
 
 ## Architecture
 
