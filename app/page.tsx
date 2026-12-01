@@ -32,6 +32,7 @@ const DELIVERY_LABEL: Record<string, string> = {
   sent: "sent",
   test_address: "not sent (test address)",
   skipped_replied: "not sent (guest already replied)",
+  superseded: "not sent (a later reply was already approved)",
   failed: "FAILED",
 };
 

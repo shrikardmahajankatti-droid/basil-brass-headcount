@@ -164,8 +164,11 @@ function clockOf(run: ValidRun, nowMs: number = Date.now()): number {
 export async function loadRun(idOrEventId: string): Promise<RunRecord> {
   const store = getStore();
   const id = idOrEventId.trim(); // Next.js has already decoded the route param
-  const run = (await store.getRun(id)) ?? (await store.latestRunForEvent(id).then((rid) => (rid ? store.getRun(rid) : null)));
-  if (!run) throw new HttpError(404, `No event run found for "${id}"`);
+  const byId = await store.getRun(id);
+  if (byId) return byId;
+  const run = await store.latestRunForEvent(id).then((rid) => (rid ? store.getRun(rid) : null));
+  // Live runs are reachable only by their private runId: every guest sees the [EV-xx] tag in their emails.
+  if (!run || (run.kind === "valid" && run.live)) throw new HttpError(404, `No event run found for "${id}"`);
   return run;
 }
 
@@ -337,10 +340,14 @@ function arrivalMinute(run: LiveRun, receivedAt: string): number {
   return Math.max(0, Math.floor((t - run.live.confirmedAt) / 60_000));
 }
 
-/** Parses an inbound reply and stores a pending action with the engine's proposal. Once per reply. */
+/**
+ * Parses an inbound reply and stores a pending action with the engine's proposal. Callers hold the run lock; the
+ * replyId check makes it once per reply, and a failure leaves no marker, so the next tick retries.
+ */
 async function draftAction(run: LiveRun, reply: InboundReply): Promise<void> {
   const deps = liveDeps();
-  if (!reply.guestId || !(await deps.store.claim(`action:${reply.id}`))) return;
+  if (!reply.guestId) return;
+  if ((await deps.store.listActions(run.runId)).some((a) => a.replyId === reply.id)) return;
   const W = run.roster.event.rsvp_window_minutes;
   const at = arrivalMinute(run, reply.received_at);
   const late = at > W;
@@ -371,17 +378,24 @@ async function draftAction(run: LiveRun, reply: InboundReply): Promise<void> {
   await deps.store.saveAction(run.runId, action);
 }
 
+const MAX_DRAFTS_PER_TICK = 5;
+
 /** Drafts actions for stored replies that have none yet; returns each guest's first reply minute. */
 async function ensureActions(run: LiveRun): Promise<Map<string, number>> {
   const deps = liveDeps();
   const inbound = await deps.store.listInbound(run.runId);
   const drafted = new Set((await deps.store.listActions(run.runId)).map((a) => a.replyId));
   const repliedAt = new Map<string, number>();
+  let drafts = 0;
   for (const r of inbound) {
     if (!r.guestId) continue;
     const m = arrivalMinute(run, r.received_at);
     repliedAt.set(r.guestId, Math.min(repliedAt.get(r.guestId) ?? Infinity, m));
-    if (!drafted.has(r.id)) await draftAction(run, r);
+    // Capped per tick so Gemini parsing cannot hold the lock for long; the rest are drafted next tick.
+    if (!drafted.has(r.id) && drafts < MAX_DRAFTS_PER_TICK) {
+      drafts++;
+      await draftAction(run, r);
+    }
   }
   return repliedAt;
 }
@@ -402,7 +416,8 @@ export async function confirmEvent(runId: string) {
 async function tickRun(run: LiveRun) {
   if (run.live.confirmedAt === null) return { runId: run.runId, skipped: "not confirmed" };
   const deps = liveDeps();
-  if (!(await deps.store.lock(run.runId, 55))) return { runId: run.runId, skipped: "busy" };
+  const token = await deps.store.lock(run.runId, 55);
+  if (!token) return { runId: run.runId, skipped: "busy" };
   try {
     const repliedAt = await ensureActions(run);
     const sim = simulate(run.roster, await getStore().getReplies(run.runId), clockOf(run));
@@ -411,7 +426,7 @@ async function tickRun(run: LiveRun) {
     const drained = await drainQueue(run.runId, sim.outbox, deps);
     return { runId: run.runId, queued, ...drained };
   } finally {
-    await deps.store.unlock(run.runId);
+    await deps.store.unlock(run.runId, token);
   }
 }
 
@@ -429,7 +444,7 @@ export async function tickAllLive() {
     const run = await getStore().getRun(id);
     if (run?.kind !== "valid" || !run.live) continue;
     try {
-      results.push(await tickRun(run as ValidRun & { live: { confirmedAt: number | null } }));
+      results.push(await tickRun(run as LiveRun));
     } catch (err) {
       results.push({ runId: id, error: err instanceof Error ? err.message : String(err) });
     }
@@ -460,11 +475,12 @@ const waitTick = () => new Promise((r) => setTimeout(r, 100));
 async function withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
   const { store } = liveDeps();
   for (let i = 0; i < 80; i++) {
-    if (await store.lock(runId, 55)) {
+    const token = await store.lock(runId, 55);
+    if (token) {
       try {
         return await fn();
       } finally {
-        await store.unlock(runId);
+        await store.unlock(runId, token);
       }
     }
     await waitTick();
@@ -521,6 +537,8 @@ export async function decideAction(runId: string, actionId: string, req: Request
         const replies = (await deps.store.listInbound(run.runId)).filter((r) => r.guestId === action.guestId);
         const latest = replies[replies.length - 1];
         const subject = replySubject(latest?.subject ?? e.subject, run.roster.event.event_id);
+        // A later reply from this guest is already approved: the clarification would be stale. Record, don't send.
+        const stale = committed.some((r) => r.guest_id === action.guestId && !r.late && r.at_minute > action.atMinute);
         const entry: LedgerEntry = {
           key: keysAfter[idx],
           engineId: e.id,
@@ -530,11 +548,11 @@ export async function decideAction(runId: string, actionId: string, req: Request
           to: e.to,
           subject,
           messageId: newMessageId(deps.from),
-          state: "queued",
+          state: stale ? "superseded" : "queued",
           resendId: null,
           attempts: 0,
           nextAttemptAt: 0,
-          lastError: null,
+          lastError: stale ? "not sent (a later reply was already approved)" : null,
           queuedAt: deps.now(),
           sentAt: null,
           subjectOverride: subject,
@@ -542,10 +560,11 @@ export async function decideAction(runId: string, actionId: string, req: Request
           ...(latest ? { inReplyTo: latest.message_id } : {}),
           references: await deps.store.getThread(run.runId, action.guestId),
         };
-        await deps.store.putLedger(run.runId, entry);
-        await deps.store.indexMessage(entry.messageId, run.runId, action.guestId);
-        await deps.store.enqueue(run.runId, [entry.key]);
-        followUps = 1;
+        if ((await deps.store.addLedgerIfAbsent(run.runId, entry)) && !stale) {
+          await deps.store.indexMessage(entry.messageId, run.runId, action.guestId);
+          await deps.store.enqueue(run.runId, [entry.key]);
+          followUps = 1;
+        }
       }
     }
 
@@ -576,6 +595,7 @@ export async function markReplyRead(runId: string, replyId: string) {
 export async function receiveWebhook(req: Request) {
   const declared = Number(req.headers.get("content-length") ?? 0);
   if (declared > 256 * 1024) throw new HttpError(413, "Payload too large");
+  if (!isLiveMode()) throw new HttpError(503, "Live email mode is off (RESEND_API_KEY is not set)");
   const raw = await req.text(); // the raw body is what Svix signed
   const deps = liveDeps();
   const runs = async (): Promise<MappingRun[]> => {
@@ -594,7 +614,14 @@ export async function receiveWebhook(req: Request) {
   };
   const onStored = async (reply: InboundReply) => {
     const run = reply.runId ? await getStore().getRun(reply.runId) : null;
-    if (run?.kind === "valid" && run.live) await draftAction(run as LiveRun, reply);
+    if (run?.kind !== "valid" || !run.live) return;
+    const token = await deps.store.lock(run.runId, 55);
+    if (!token) return; // the tick holds the lock and will draft this reply itself
+    try {
+      await draftAction(run as LiveRun, reply);
+    } finally {
+      await deps.store.unlock(run.runId, token);
+    }
   };
   return handleInboundWebhook(raw, req.headers, deps, runs, onStored);
 }

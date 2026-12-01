@@ -161,3 +161,42 @@ test("demo mode shows none of the live controls", async ({ page }) => {
   await page.getByTestId("guest-G001").click();
   await expect(page.getByTestId("sidebar")).toContainText("Aarav Mehta");
 });
+
+test("banners: quota paused, replies holding the final, failed sends", async ({ page }) => {
+  const state = liveState();
+  Object.assign(state, { status: "closed", virtualNow: 45 });
+  Object.assign(state.live, {
+    quota: { date: "2026-12-01", used: 100, limit: 100, left: 0, paused: true },
+    queued: 4,
+    holdingFinal: 1,
+    failed: [{ key: `${RUN}:invite:G001:1`, to: "aarav@gmail.com", subject: `[EV-01] RSVP: ${EVENT_NAME}`, error: "service_unavailable: down" }],
+  });
+  await page.route(`**/api/events/${RUN}/tick`, (route) => route.fulfill({ json: { ok: true, runId: RUN } }));
+  await page.route(`**/api/events/${RUN}`, (route) => route.fulfill({ json: state }));
+  await page.goto(`/?run=${RUN}`);
+  await expect(page.getByTestId("quota-banner")).toHaveText("Daily email quota reached, 4 emails queued, resumes tomorrow");
+  await expect(page.getByTestId("hold-banner")).toHaveText("1 reply needs approval before the final headcount is sent");
+  await expect(page.getByTestId("failed-banner")).toContainText("aarav@gmail.com: service_unavailable: down");
+  await expect(page.getByTestId("quota-meter")).toHaveText("100/100 today");
+});
+
+test("live mode: an unconfirmed run shows the confirm step and sends nothing until confirmed", async ({ page }) => {
+  const state = liveState();
+  Object.assign(state, { virtualNow: 0, outbox: state.outbox });
+  Object.assign(state.live, { confirmed: false, confirmedAt: null, delivery: {}, actions: [], inbound: [], unmatched: [] });
+  let confirmed = 0;
+  await page.route(`**/api/events/${RUN}/confirm`, async (route) => {
+    confirmed++;
+    Object.assign(state.live, { confirmed: true, confirmedAt: Date.now() });
+    await route.fulfill({ json: state });
+  });
+  await page.route(`**/api/events/${RUN}/tick`, (route) => route.fulfill({ json: { ok: true, runId: RUN } }));
+  await page.route(`**/api/events/${RUN}`, (route) => route.fulfill({ json: state }));
+  await page.goto(`/?run=${RUN}`);
+  await expect(page.getByTestId("confirm-panel")).toContainText("Send invitations to 2 guests?");
+  await expect(page.getByTestId("confirm-panel")).toContainText("Uses 2 of 63 emails left today");
+  expect(confirmed).toBe(0);
+  await page.getByTestId("confirm-send").click();
+  await expect(page.getByTestId("confirm-panel")).toHaveCount(0);
+  expect(confirmed).toBe(1);
+});

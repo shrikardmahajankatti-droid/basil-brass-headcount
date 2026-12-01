@@ -6,11 +6,12 @@
  *       replies:{runId|unmatched} (hash of inbound replies), msgid:{Message-ID} (our sent id -> run/guest),
  *       once:{key} (dedupe markers for svix-id and message_id), actions:{runId} (hash of draft actions).
  */
+import { randomUUID } from "node:crypto";
 import { Redis } from "@upstash/redis";
 
 import type { ParsedReply } from "@/lib/types";
 
-export type LedgerState = "queued" | "sent" | "test_address" | "skipped_replied" | "failed";
+export type LedgerState = "queued" | "sent" | "test_address" | "skipped_replied" | "superseded" | "failed";
 
 export interface LedgerEntry {
   /** Idempotency key: runId:type:guestId:n. */
@@ -29,6 +30,8 @@ export interface LedgerEntry {
   lastError: string | null;
   queuedAt: number;
   sentAt: number | null;
+  /** Body fixed at queue time, so a retry sends exactly the same payload under the same Idempotency-Key. */
+  body?: string;
   /** Approved follow-ups only: sent in the guest's thread instead of with the engine's subject/body. */
   subjectOverride?: string;
   bodyOverride?: string;
@@ -80,6 +83,8 @@ export interface Action {
 export interface LiveStore {
   getLedger(runId: string): Promise<Record<string, LedgerEntry>>;
   putLedger(runId: string, entry: LedgerEntry): Promise<void>;
+  /** HSETNX: creates the entry only if its key is new; false if another writer got there first. */
+  addLedgerIfAbsent(runId: string, entry: LedgerEntry): Promise<boolean>;
   enqueue(runId: string, keys: string[]): Promise<void>;
   getQueue(runId: string): Promise<string[]>;
   dequeue(runId: string, key: string): Promise<void>;
@@ -102,12 +107,14 @@ export interface LiveStore {
   markRead(scope: string, replyId: string): Promise<boolean>;
   saveAction(runId: string, action: Action): Promise<void>;
   listActions(runId: string): Promise<Action[]>;
-  /** Returns true if the lock was taken. */
-  lock(runId: string, seconds: number): Promise<boolean>;
-  unlock(runId: string): Promise<void>;
+  /** Returns an owner token if the lock was taken, else null. */
+  lock(runId: string, seconds: number): Promise<string | null>;
+  /** Releases only if `token` still owns the lock (an expired lock may belong to someone else now). */
+  unlock(runId: string, token: string): Promise<void>;
 }
 
 const TTL = 60 * 60 * 24 * 14;
+const UNLOCK_SCRIPT = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end`;
 const DAY_TTL = 60 * 60 * 48;
 
 export class RedisLiveStore implements LiveStore {
@@ -119,6 +126,11 @@ export class RedisLiveStore implements LiveStore {
   async putLedger(runId: string, e: LedgerEntry) {
     await this.r.hset(`sent:${runId}`, { [e.key]: e });
     await this.r.expire(`sent:${runId}`, TTL);
+  }
+  async addLedgerIfAbsent(runId: string, e: LedgerEntry) {
+    const added = (await this.r.hsetnx(`sent:${runId}`, e.key, e)) === 1;
+    await this.r.expire(`sent:${runId}`, TTL);
+    return added;
   }
   async enqueue(runId: string, keys: string[]) {
     if (keys.length === 0) return;
@@ -193,10 +205,11 @@ export class RedisLiveStore implements LiveStore {
     return sortActions(Object.values(all));
   }
   async lock(runId: string, seconds: number) {
-    return (await this.r.set(`lock:${runId}`, 1, { nx: true, ex: seconds })) === "OK";
+    const token = randomUUID();
+    return (await this.r.set(`lock:${runId}`, token, { nx: true, ex: seconds })) === "OK" ? token : null;
   }
-  async unlock(runId: string) {
-    await this.r.del(`lock:${runId}`);
+  async unlock(runId: string, token: string) {
+    await this.r.eval(UNLOCK_SCRIPT, [`lock:${runId}`], [token]);
   }
 }
 
@@ -207,7 +220,7 @@ export class MemoryLiveStore implements LiveStore {
   paused = new Set<string>();
   threads = new Map<string, string[]>();
   runs = new Set<string>();
-  locks = new Set<string>();
+  locks = new Map<string, { token: string; until: number }>();
   messages = new Map<string, { runId: string; guestId: string }>();
   claims = new Set<string>();
   inbound = new Map<string, Map<string, InboundReply>>();
@@ -218,6 +231,11 @@ export class MemoryLiveStore implements LiveStore {
   }
   async putLedger(runId: string, e: LedgerEntry) {
     this.ledgers.set(runId, { ...(this.ledgers.get(runId) ?? {}), [e.key]: structuredClone(e) });
+  }
+  async addLedgerIfAbsent(runId: string, e: LedgerEntry) {
+    if (this.ledgers.get(runId)?.[e.key]) return false;
+    await this.putLedger(runId, e);
+    return true;
   }
   async enqueue(runId: string, keys: string[]) {
     this.queues.set(runId, [...(this.queues.get(runId) ?? []), ...keys]);
@@ -291,13 +309,15 @@ export class MemoryLiveStore implements LiveStore {
   async listActions(runId: string) {
     return sortActions(structuredClone([...(this.actions.get(runId)?.values() ?? [])]));
   }
-  async lock(runId: string) {
-    if (this.locks.has(runId)) return false;
-    this.locks.add(runId);
-    return true;
+  async lock(runId: string, seconds: number) {
+    const held = this.locks.get(runId);
+    if (held && held.until > Date.now()) return null;
+    const token = randomUUID();
+    this.locks.set(runId, { token, until: Date.now() + seconds * 1000 });
+    return token;
   }
-  async unlock(runId: string) {
-    this.locks.delete(runId);
+  async unlock(runId: string, token: string) {
+    if (this.locks.get(runId)?.token === token) this.locks.delete(runId);
   }
 }
 

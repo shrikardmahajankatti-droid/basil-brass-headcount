@@ -118,6 +118,7 @@ export async function syncLedger(
       guestId: e.guest_id,
       to: e.to,
       subject: e.subject,
+      body: e.body,
       messageId: newMessageId(deps.from),
       state: !permitted ? "failed" : testAddr ? "test_address" : replied ? "skipped_replied" : "queued",
       resendId: null,
@@ -133,7 +134,7 @@ export async function syncLedger(
       queuedAt: deps.now(),
       sentAt: null,
     };
-    await deps.store.putLedger(runId, entry);
+    if (!(await deps.store.addLedgerIfAbsent(runId, entry))) continue; // another writer created it first
     if (e.guest_id && e.kind !== "escalation" && e.kind !== "final") await deps.store.indexMessage(entry.messageId, runId, e.guest_id);
     if (entry.state === "queued") toQueue.push(key);
   }
@@ -172,7 +173,7 @@ export async function drainQueue(runId: string, outbox: Email[], deps: LiveDeps)
     const res = await deps.transport.send({
       to: entry.to,
       subject: entry.subjectOverride ?? email.subject,
-      text: entry.bodyOverride ?? email.body,
+      text: entry.bodyOverride ?? entry.body ?? email.body,
       messageId: entry.messageId,
       idempotencyKey: key,
       ...(entry.inReplyTo ? { inReplyTo: entry.inReplyTo } : {}),

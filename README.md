@@ -19,7 +19,7 @@ nothing goes to guests.
 
 ---
 
-## Demo mode (the only mode)
+## Demo mode (the default)
 
 The logic is real; exactly two things are swapped so the whole lifecycle fits in a demo:
 
@@ -31,6 +31,54 @@ The logic is real; exactly two things are swapped so the whole lifecycle fits in
 State is never mutated in place: each request replays `simulate(roster, replies, virtualNow)`, a pure
 deterministic function. Only `{ runId, roster, replies, createdAt, speed, manualOffset }` is stored, so closing is
 idempotent and the final email can only ever be produced once.
+
+---
+
+## Live email mode (optional, off unless `RESEND_API_KEY` is set)
+
+With `RESEND_API_KEY` unset the app is exactly the demo above (pinned by `tests/demo-golden.test.ts`). With it set,
+every upload becomes a **live run**: the same engine decides every email, and [Resend](https://resend.com) delivers
+it to real inboxes. Guests reply by email and the host approves each reply before anything changes.
+
+**Environment** (Vercel → Settings → Environment Variables; see [`.env.example`](.env.example)):
+
+| Variable | Purpose |
+|---|---|
+| `RESEND_API_KEY` | Turns live mode on. |
+| `RESEND_FROM` | Verified sender, also `reply_to`, e.g. `events@stackin4u.shop`. Message-IDs use its domain. |
+| `RESEND_WEBHOOK_SECRET` | Signing secret (`whsec_...`) of the `email.received` webhook. |
+| `CRON_SECRET` | Bearer token for `POST /api/cron/tick`. |
+| `KV_REST_API_URL` / `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_*`) | **Required in live mode** (Upstash Redis). Without them an upload fails with a clear 503 and nothing is sent. |
+| `PENDING_AT_CLOSE` | `hold` (default) or `ignore`: what happens to replies still awaiting approval at close. |
+
+**Flow**
+1. **Upload, then confirm.** Nothing is sent until the host clicks *Send invitations* ("Send invitations to N guests?
+   Uses M of X emails left today"). That click is t=0 of a real-minute clock.
+2. **Sending.** Each tick replays the engine, adds new emails to the ledger (`sent:{runId}`) and queue
+   (`queue:{runId}`), and sends them from `RESEND_FROM` (with `reply_to` set to the same address), each with our own
+   `Message-ID` and the Resend `Idempotency-Key` `runId:type:guestId:n`, so no email is ever sent twice. Reserved test
+   domains (`example.com/.org/.net`, `*.test`, `*.invalid`, `*.example`) are never sent; they show as
+   "not sent (test address)".
+3. **Quota.** The free plan allows 100 emails/day, and received emails count too. The header meter shows usage. At
+   100, or on Resend's `429 daily_quota_exceeded`, sending pauses with a red banner and resumes after midnight UTC.
+   Other errors retry twice (30 s, 60 s), then show as failed.
+4. **Replies.** Resend posts `email.received` to `/api/webhooks/resend`. The app verifies the Svix signature, fetches
+   the email, strips quoted history, and matches it to a guest by `In-Reply-To`/`References`, then by `[EV-xx]` +
+   sender; anything else appears as *unmatched*. Each reply stops that guest's reminders.
+5. **Approval.** Each reply becomes a pending action showing how it was read, the proposed status and, for a first
+   maybe/unclear, the drafted clarification. *Approve* commits it at the time it arrived and sends the follow-up in
+   the guest's thread (`Re:` subject, `In-Reply-To`, full `References`). *Edit* changes the body (the subject is
+   locked), status or plus-ones. *Reject* discards it. Approving twice never sends twice.
+6. **Close.** Waitlisted, ESCALATION and Final headcount emails are automatic. In `hold` mode they wait until no reply
+   is pending ("N replies need approval before the final headcount is sent").
+
+**Ticking.** The open page ticks its run every 30 s (`POST /api/events/{runId}/tick`). For runs nobody is watching,
+call `POST /api/cron/tick` every minute. Vercel Hobby cron only runs once a day, so use a free external scheduler:
+
+1. Create an account at [cron-job.org](https://cron-job.org) → *Create cronjob*.
+2. URL `https://basil-brass-headcount-nine.vercel.app/api/cron/tick`, schedule *every 1 minute*.
+3. *Advanced* → Request method **POST**, add header `Authorization` = `Bearer <your CRON_SECRET>`.
+4. Save, then use *Test run* to check it answers `200 {"ok":true,...}` (401 means the header is wrong).
 
 ---
 
@@ -275,6 +323,17 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
 42. **The live UI is tested against a mocked live state** (`e2e/live-ui.spec.ts` routes `GET /api/events/{runId}`
     and the read endpoint), because a real live run needs a Resend account and Redis. The server side of the same
     flows is covered by the vitest suites.
+43. **Live runs are reachable only by their runId.** Every guest sees the `[EV-xx]` tag, so in live mode the event-id
+    alias (`/api/events/EV-xx`) does not resolve a live run (404). The page URL (`?run=<uuid>`) is the host's private
+    link: anyone holding it can act as the host, as the brief has no login. Do not share it.
+44. **Hardening from code review.** The run lock has an owner token and is released by compare-and-delete; new ledger
+    entries are created with `HSETNX`; drafting is capped at 5 replies per tick and leaves no marker on failure, so the
+    next tick retries; an inbound reply is stored (idempotently, id derived from its Message-ID) before it is marked
+    seen, so a storage error is retried by Resend; each queued email keeps the body it was queued with, so a retry
+    sends the identical payload; approving an older maybe after a newer reply was approved records the clarification as
+    "not sent (a later reply was already approved)"; the webhook answers 503 while live mode is off.
+    Not changed: `live:runs` is not pruned (each cron tick replays every live run, cheap at this scale, and keeps late
+    replies to closed events mapped instead of "unmatched").
 
 ## Architecture
 
@@ -293,6 +352,13 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
                                                  ├─► lib/outbox.ts   append-only, recipient guard
                                                  ├─► lib/strings.ts  exact subjects & bodies
                                                  └─► lib/report.ts   final headcount text
+
+  Live mode only (RESEND_API_KEY set):
+  lib/service.ts ──► lib/mail/live.ts      tick: engine outbox − ledger → queue → drain (quota, throttle, retries)
+                 ├─► lib/mail/transport.ts ResendTransport (POST /emails, Idempotency-Key, Message-ID) | DemoTransport
+                 ├─► lib/mail/inbound.ts   webhook: Svix verify → Receiving API → map → store
+                 ├─► lib/mail/actions.ts   engine what-if → proposed status + drafted clarification
+                 └─► lib/mail/live-store.ts Redis keys: sent:, queue:, quota:, replies:, actions:, thread:, msgid:
 ```
 
 ## Run locally

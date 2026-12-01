@@ -8,7 +8,7 @@
  *   GET https://api.resend.com/emails/receiving/{email_id}
  *   Source: https://resend.com/docs/api-reference/emails/retrieve-received-email
  */
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { HttpError } from "@/lib/http";
 import { utcDate, type LiveDeps } from "@/lib/mail/live";
 import type { InboundReply } from "@/lib/mail/live-store";
@@ -125,6 +125,12 @@ async function mapToGuest(
   return null;
 }
 
+/** A stable reply id from the email's Message-ID (uuid-shaped). */
+export function replyIdFor(messageId: string): string {
+  const h = createHash("sha256").update(messageId).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
 /** Handles one verified-or-not webhook delivery. Returns the HTTP status and body; never stores on a bad signature. */
 export async function handleInboundWebhook(
   rawBody: string,
@@ -166,7 +172,7 @@ export async function handleInboundWebhook(
     await deps.store.claim(`svix:${svixId}`);
     return { status: 200, body: { ok: true, ignored: "no message_id" } };
   }
-  if (!(await deps.store.claim(`msg:${messageId}`))) {
+  if (await deps.store.hasClaim(`msg:${messageId}`)) {
     await deps.store.claim(`svix:${svixId}`);
     return { status: 200, body: { ok: true, duplicate: "message_id" } };
   }
@@ -174,7 +180,8 @@ export async function handleInboundWebhook(
   const from = addressOf(email.from || str(event.data?.from) || "");
   const hit = await mapToGuest(email, from, deps, runs);
   const reply: InboundReply = {
-    id: randomUUID(),
+    // Derived from message_id, so storing the same email again is an idempotent upsert.
+    id: replyIdFor(messageId),
     runId: hit?.runId ?? null,
     guestId: hit?.guestId ?? null,
     from,
@@ -187,10 +194,13 @@ export async function handleInboundWebhook(
     unread: true,
     email_id: emailId,
   };
+  // Store first; only then mark it seen. If storing fails, the non-2xx makes Resend retry and the retry stores it.
   await deps.store.saveInbound(hit?.runId ?? "unmatched", reply);
-  if (hit) await deps.store.appendThread(hit.runId, hit.guestId, messageId);
-  // Resend counts received emails against the same daily quota.
-  await deps.store.addQuota(utcDate(deps.now()), 1);
+  if (await deps.store.claim(`msg:${messageId}`)) {
+    if (hit) await deps.store.appendThread(hit.runId, hit.guestId, messageId);
+    // Resend counts received emails against the same daily quota.
+    await deps.store.addQuota(utcDate(deps.now()), 1);
+  }
   await deps.store.claim(`svix:${svixId}`);
   if (hit) {
     try {
