@@ -188,6 +188,7 @@ export async function drainQueue(runId: string, outbox: Email[], deps: LiveDeps)
       Object.assign(entry, { state: "sent", resendId: res.id, sentAt: deps.now(), lastError: null });
       await deps.store.putLedger(runId, entry);
       await deps.store.dequeue(runId, key);
+      await deps.store.indexResendId(res.id, runId, key);
       await deps.store.addQuota(date, 1, "sent");
       if (entry.guestId && entry.kind !== "escalation") await deps.store.appendThread(runId, entry.guestId, entry.messageId);
       sent++;

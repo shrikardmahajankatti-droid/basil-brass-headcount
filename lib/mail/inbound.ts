@@ -105,12 +105,15 @@ async function mapToGuest(
   from: string,
   deps: LiveDeps,
   runs: () => Promise<MappingRun[]>,
-): Promise<{ runId: string; guestId: string } | null> {
+): Promise<{ runId: string; guestId: string; via: "in-reply-to" | "references" | "subject+sender" } | null> {
   // 1. Threading headers that point at one of our Message-IDs.
-  for (const id of [email.in_reply_to, ...[...email.references].reverse()]) {
-    if (!id) continue;
+  if (email.in_reply_to) {
+    const hit = await deps.store.lookupMessage(email.in_reply_to);
+    if (hit) return { ...hit, via: "in-reply-to" };
+  }
+  for (const id of [...email.references].reverse()) {
     const hit = await deps.store.lookupMessage(id);
-    if (hit) return hit;
+    if (hit) return { ...hit, via: "references" };
   }
   // 2. [EV-xx] subject tag + sender address: the latest live run for that event that has this guest.
   const tag = /\[([^\]\s]+)\]/.exec(email.subject)?.[1]?.toUpperCase();
@@ -120,9 +123,49 @@ async function mapToGuest(
     .sort((a, b) => b.startedAt - a.startedAt);
   for (const r of candidates) {
     const g = r.guests.find((x) => x.email.toLowerCase() === from);
-    if (g) return { runId: r.runId, guestId: g.guest_id };
+    if (g) return { runId: r.runId, guestId: g.guest_id, via: "subject+sender" };
   }
   return null;
+}
+
+/**
+ * Resend delivery events, matched to our ledger by data.email_id (the id POST /emails returned).
+ * Arrival order is not guaranteed, so a status never moves down: delayed < delivered = bounced (first final wins);
+ * email.sent only confirms what the send call already recorded.
+ * Source: https://resend.com/docs/dashboard/webhooks/event-types
+ */
+const DELIVERY_STATUS: Record<string, "sent" | "delayed" | "delivered" | "bounced"> = {
+  "email.sent": "sent",
+  "email.delivery_delayed": "delayed",
+  "email.delivered": "delivered",
+  "email.bounced": "bounced",
+};
+const RANK = { sent: 0, delayed: 1, delivered: 2, bounced: 2 } as const;
+
+interface DeliveryEvent {
+  created_at?: string;
+  data?: { email_id?: unknown; created_at?: unknown; bounce?: { message?: unknown; type?: unknown } };
+}
+
+async function applyDeliveryEvent(type: string, event: DeliveryEvent, deps: LiveDeps): Promise<Record<string, unknown>> {
+  const emailId = str(event.data?.email_id);
+  if (!emailId) return { ignored: "no email_id" };
+  const hit = await deps.store.lookupResendId(emailId);
+  if (!hit) return { ignored: "unknown email id" };
+  const entry = (await deps.store.getLedger(hit.runId))[hit.key];
+  if (!entry) return { ignored: "unknown email id" };
+  const next = DELIVERY_STATUS[type];
+  const current = entry.deliveryStatus ?? "sent";
+  const final = current === "delivered" || current === "bounced";
+  if (next === "sent" || final || RANK[next] <= RANK[current]) return { unchanged: current };
+  entry.deliveryStatus = next;
+  entry.deliveryAt = str(event.created_at) ?? str(event.data?.created_at) ?? new Date(deps.now()).toISOString();
+  if (next === "bounced") {
+    const b = event.data?.bounce;
+    entry.bounceReason = [str(b?.type), str(b?.message)].filter(Boolean).join(": ") || "bounced";
+  }
+  await deps.store.putLedger(hit.runId, entry);
+  return { updated: next };
 }
 
 /** A stable reply id from the email's Message-ID (uuid-shaped). */
@@ -153,8 +196,14 @@ export async function handleInboundWebhook(
   } catch {
     return { status: 200, body: { ok: true, ignored: "not json" } };
   }
-  if (event.type !== "email.received") return { status: 200, body: { ok: true, ignored: String(event.type) } };
   const svixId = headers.get("svix-id") ?? "";
+  if (typeof event.type === "string" && event.type in DELIVERY_STATUS) {
+    if (await deps.store.hasClaim(`svix:${svixId}`)) return { status: 200, body: { ok: true, duplicate: "svix-id" } };
+    const result = await applyDeliveryEvent(event.type, event as DeliveryEvent, deps);
+    await deps.store.claim(`svix:${svixId}`);
+    return { status: 200, body: { ok: true, ...result } };
+  }
+  if (event.type !== "email.received") return { status: 200, body: { ok: true, ignored: String(event.type) } };
   if (await deps.store.hasClaim(`svix:${svixId}`)) return { status: 200, body: { ok: true, duplicate: "svix-id" } };
   const emailId = str(event.data?.email_id);
   if (!emailId || !EMAIL_ID.test(emailId)) return { status: 200, body: { ok: true, ignored: "no email_id" } };
@@ -193,6 +242,7 @@ export async function handleInboundWebhook(
     references: email.references,
     unread: true,
     email_id: emailId,
+    mappedBy: hit?.via ?? "unmatched",
   };
   // Store first; only then mark it seen. If storing fails, the non-2xx makes Resend retry and the retry stores it.
   await deps.store.saveInbound(hit?.runId ?? "unmatched", reply);

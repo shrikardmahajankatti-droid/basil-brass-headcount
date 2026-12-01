@@ -56,6 +56,8 @@ export interface InboundReply {
   references: string[];
   unread: boolean;
   email_id: string;
+  /** How the reply was matched to a guest (shown in the debug block). */
+  mappedBy?: "in-reply-to" | "references" | "subject+sender" | "unmatched";
 }
 
 export interface DraftEmail {
@@ -103,6 +105,9 @@ export interface LiveStore {
   addLiveRun(runId: string): Promise<void>;
   liveRuns(): Promise<string[]>;
   indexMessage(messageId: string, runId: string, guestId: string): Promise<void>;
+  /** Resend email id -> the ledger entry it was sent from (for delivery webhooks). */
+  indexResendId(resendId: string, runId: string, key: string): Promise<void>;
+  lookupResendId(resendId: string): Promise<{ runId: string; key: string } | null>;
   lookupMessage(messageId: string): Promise<{ runId: string; guestId: string } | null>;
   /** SET NX: true only for the first caller. */
   claim(key: string): Promise<boolean>;
@@ -193,6 +198,12 @@ export class RedisLiveStore implements LiveStore {
   }
   async lookupMessage(messageId: string) {
     return (await this.r.get<{ runId: string; guestId: string }>(`${this.p}msgid:${messageId}`)) ?? null;
+  }
+  async indexResendId(resendId: string, runId: string, key: string) {
+    await this.r.set(`${this.p}resendid:${resendId}`, { runId, key }, { ex: TTL });
+  }
+  async lookupResendId(resendId: string) {
+    return (await this.r.get<{ runId: string; key: string }>(`${this.p}resendid:${resendId}`)) ?? null;
   }
   async claim(key: string) {
     return (await this.r.set(`${this.p}once:${key}`, 1, { nx: true, ex: TTL })) === "OK";
@@ -300,6 +311,13 @@ export class MemoryLiveStore implements LiveStore {
   }
   async lookupMessage(messageId: string) {
     return this.messages.get(messageId) ?? null;
+  }
+  resendIds = new Map<string, { runId: string; key: string }>();
+  async indexResendId(resendId: string, runId: string, key: string) {
+    this.resendIds.set(resendId, { runId, key });
+  }
+  async lookupResendId(resendId: string) {
+    return this.resendIds.get(resendId) ?? null;
   }
   async claim(key: string) {
     if (this.claims.has(key)) return false;
