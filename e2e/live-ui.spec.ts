@@ -35,10 +35,19 @@ function liveState() {
       confirmed: true,
       confirmedAt: T0,
       sendableGuests: 2,
-      quota: { date: "2026-12-01", used: 37, limit: 100, left: 63, paused: false },
+      recipients: [
+        { guest_id: "G001", name: "Aarav Mehta", email: "aarav@gmail.com", test: false },
+        { guest_id: "G002", name: "Diya Sharma", email: "diya@gmail.com", test: false },
+      ],
+      quota: { date: "2026-12-01", used: 37, sent: 30, received: 7, limit: 100, left: 63, paused: false },
+      counts: { sent: 2, delivered: 1, bounced: 1 },
+      bounced: ["G001"],
       queued: 0,
       failed: [],
-      delivery: { 1: { state: "sent", note: null, sentAt: T0 }, 2: { state: "sent", note: null, sentAt: T0 } },
+      delivery: {
+        1: { state: "sent", status: "bounced", note: null, to: "aarav@gmail.com", sentAt: T0, statusAt: new Date(T0 + 60_000).toISOString(), resendId: "re_aaa", messageId: "<inv1@stackin4u.shop>", bounceReason: "Permanent: Mailbox does not exist" },
+        2: { state: "sent", status: "delivered", note: null, to: "diya@gmail.com", sentAt: T0, statusAt: new Date(T0 + 60_000).toISOString(), resendId: "re_bbb", messageId: "<inv2@stackin4u.shop>" },
+      },
       pendingAtClose: "hold",
       holdingFinal: 0,
       actions: [
@@ -72,6 +81,7 @@ function liveState() {
           references: [],
           unread: true,
           email_id: "e1",
+          mappedBy: "in-reply-to",
         },
       ],
       unmatched: [
@@ -193,10 +203,70 @@ test("live mode: an unconfirmed run shows the confirm step and sends nothing unt
   await page.route(`**/api/events/${RUN}/tick`, (route) => route.fulfill({ json: { ok: true, runId: RUN } }));
   await page.route(`**/api/events/${RUN}`, (route) => route.fulfill({ json: state }));
   await page.goto(`/?run=${RUN}`);
-  await expect(page.getByTestId("confirm-panel")).toContainText("Send invitations to 2 guests?");
+  await expect(page.getByTestId("confirm-panel")).toContainText("Send invitations to 2 guests at their listed addresses?");
+  await expect(page.getByTestId("recipients")).toContainText("aarav@gmail.com");
+  await expect(page.getByTestId("quota-warning")).toHaveCount(0);
   await expect(page.getByTestId("confirm-panel")).toContainText("Uses 2 of 63 emails left today");
   expect(confirmed).toBe(0);
   await page.getByTestId("confirm-send").click();
   await expect(page.getByTestId("confirm-panel")).toHaveCount(0);
   expect(confirmed).toBe(1);
+});
+
+test("live outbox: status chip, time and Resend id on every email; guest Last email column and bounce flag", async ({ page }) => {
+  await mockLiveRun(page);
+  await expect(page.getByTestId("outbox-item")).toHaveCount(2);
+  await expect(page.getByTestId("outbox").getByTestId("status-chip")).toHaveText(["bounced", "delivered"]);
+  await expect(page.getByTestId("outbox-item").first()).toContainText("Resend id re_aaa");
+  await expect(page.getByTestId("outbox-item").first()).toContainText("Bounce: Permanent: Mailbox does not exist");
+  await expect(page.getByTestId("delivery-card")).toContainText("Sent 2 · Delivered 1 · Bounced 1");
+  await expect(page.getByTestId("quota-breakdown")).toHaveText("(30 sent · 7 received)");
+  await expect(page.getByTestId("guest-G001").getByTestId("bounce-flag")).toBeVisible();
+  await expect(page.getByTestId("guest-G002").getByTestId("bounce-flag")).toHaveCount(0);
+  await expect(page.getByTestId("guest-G002").getByTestId("status-chip")).toHaveText("delivered");
+});
+
+test("sidebar: every message has a collapsed debug block with headers, Resend id, mapping and status", async ({ page }) => {
+  await mockLiveRun(page);
+  await page.getByTestId("guest-G002").click();
+  const debug = page.getByTestId("sidebar").getByTestId("debug");
+  await expect(debug).toHaveCount(2);
+  await debug.nth(0).locator("summary").click();
+  await expect(debug.nth(0)).toContainText("<inv2@stackin4u.shop>");
+  await expect(debug.nth(0)).toContainText("re_bbb");
+  await expect(debug.nth(0)).toContainText("delivered");
+  await debug.nth(1).locator("summary").click();
+  await expect(debug.nth(1)).toContainText("<r1@mail.gmail.com>");
+  await expect(debug.nth(1)).toContainText("in-reply-to");
+});
+
+test("confirm panel: over quota needs the acknowledgement before Send is enabled", async ({ page }) => {
+  const state = liveState();
+  Object.assign(state, { virtualNow: 0 });
+  Object.assign(state.live, {
+    confirmed: false,
+    confirmedAt: null,
+    delivery: {},
+    actions: [],
+    inbound: [],
+    unmatched: [],
+    quota: { date: "2026-12-01", used: 99, sent: 99, received: 0, limit: 100, left: 1, paused: false },
+  });
+  const bodies: string[] = [];
+  await page.route(`**/api/events/${RUN}/confirm`, async (route) => {
+    bodies.push(route.request().postData() ?? "");
+    Object.assign(state.live, { confirmed: true, confirmedAt: Date.now() });
+    await route.fulfill({ json: state });
+  });
+  await page.route(`**/api/events/${RUN}/tick`, (route) => route.fulfill({ json: { ok: true, runId: RUN } }));
+  await page.route(`**/api/events/${RUN}`, (route) => route.fulfill({ json: state }));
+  await page.goto(`/?run=${RUN}`);
+  await expect(page.getByTestId("quota-warning")).toContainText(
+    "Only 1 can go out today; the rest queue until the quota resets, which may be after the RSVP window closes.",
+  );
+  await expect(page.getByTestId("confirm-send")).toBeDisabled();
+  await page.getByTestId("quota-ack").check();
+  await page.getByTestId("confirm-send").click();
+  await expect(page.getByTestId("confirm-panel")).toHaveCount(0);
+  expect(bodies).toEqual(['{"acknowledgeQuota":true}']);
 });

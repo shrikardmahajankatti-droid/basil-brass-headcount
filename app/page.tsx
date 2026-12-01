@@ -4,7 +4,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { SAMPLE_REPLIES } from "@/lib/sample-data";
 import type { Email, ParsedReply } from "@/lib/types";
 import { ruleChecks, summarise, type CheckResult, type EventState } from "@/app/_dashboard/checks";
-import { GuestSidebar, ModePill, QuotaMeter, RepliesFeed, UnreadBadge, type Decision } from "@/app/_dashboard/live-ui";
+import {
+  ConfirmPanel,
+  DeliveryCard,
+  GuestSidebar,
+  LastEmail,
+  LiveOutbox,
+  ModePill,
+  QuotaBreakdown,
+  QuotaMeter,
+  RepliesFeed,
+  UnreadBadge,
+  type Decision,
+} from "@/app/_dashboard/live-ui";
 import type { InboundReply } from "@/lib/mail/live-store";
 
 interface ReplyResult {
@@ -27,25 +39,10 @@ const SPEEDS = [
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const DELIVERY_LABEL: Record<string, string> = {
-  queued: "queued",
-  sent: "sent",
-  test_address: "not sent (test address)",
-  skipped_replied: "not sent (guest already replied)",
-  superseded: "not sent (a later reply was already approved)",
-  failed: "FAILED",
-};
-
-/** In live mode each email's header also shows its delivery state; demo output is unchanged. */
-function formatOutbox(outbox: Email[], delivery?: NonNullable<EventState["live"]>["delivery"]): string {
+function formatOutbox(outbox: Email[]): string {
   if (outbox.length === 0) return "(no emails yet)";
-  const status = (e: Email) => {
-    if (!delivery) return "";
-    const d = delivery[e.id];
-    return `  · ${d ? DELIVERY_LABEL[d.state] : "not sent yet"}`;
-  };
   return outbox
-    .map((e) => [`#${e.id}  minute ${e.minute}  [${e.kind}]${status(e)}`, `To: ${e.to}`, `Subject: ${e.subject}`, "", e.body].join("\n"))
+    .map((e) => [`#${e.id}  minute ${e.minute}  [${e.kind}]`, `To: ${e.to}`, `Subject: ${e.subject}`, "", e.body].join("\n"))
     .join("\n\n" + "─".repeat(60) + "\n\n");
 }
 
@@ -201,11 +198,17 @@ export default function Home() {
     await refresh(runId);
   }
 
-  async function confirmSend() {
+  async function confirmSend(acknowledgeQuota: boolean) {
     if (!runId) return;
     setBusy(true);
     try {
-      await fetch(`/api/events/${runId}/confirm`, { method: "POST" });
+      const res = await fetch(`/api/events/${runId}/confirm`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(acknowledgeQuota ? { acknowledgeQuota: true } : {}),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (data.ok === false) setErrors([data.error ?? `Could not start sending (HTTP ${res.status})`]);
       await refresh(runId);
     } catch {
       setErrors(["Could not reach the server to confirm sending"]);
@@ -361,6 +364,7 @@ export default function Home() {
               <>
                 <ModePill />
                 <QuotaMeter quota={live.quota} />
+                <QuotaBreakdown quota={live.quota} />
                 <UnreadBadge count={unread} onClick={() => document.getElementById("replies-feed")?.scrollIntoView({ behavior: "smooth" })} />
               </>
             )}
@@ -420,7 +424,7 @@ export default function Home() {
               >
                 Load sample event
               </button>
-              <button
+              {!live && <button
                 type="button"
                 data-testid="run-demo"
                 disabled={busy || demoRunning}
@@ -428,7 +432,7 @@ export default function Home() {
                 className="rounded-md bg-[#a07a3c] px-3 py-1.5 text-sm font-medium text-white hover:bg-[#8a6831] disabled:opacity-50"
               >
                 {demoRunning ? "Demo running…" : "Run demo script"}
-              </button>
+              </button>}
             </div>
             {busy && <span className="text-sm text-stone-500">Uploading…</span>}
           </div>
@@ -525,24 +529,7 @@ export default function Home() {
 
             {/* Live mode: confirm step and delivery banners (absent in demo mode) */}
             {valid && state.live && !state.live.confirmed && (
-              <section data-testid="confirm-panel" className="rounded-xl border border-amber-300 bg-amber-50 p-4 shadow-sm">
-                <p className="font-medium text-stone-900">Send invitations to {state.guests.length} guests?</p>
-                <p className="mt-1 text-sm text-stone-600">
-                  Uses {state.live.sendableGuests} of {state.live.quota.left} emails left today
-                  {state.guests.length > state.live.sendableGuests &&
-                    ` (${state.guests.length - state.live.sendableGuests} reserved test addresses are not sent)`}
-                  . Nothing is emailed until you confirm; the RSVP clock starts then.
-                </p>
-                <button
-                  type="button"
-                  data-testid="confirm-send"
-                  disabled={busy}
-                  onClick={() => void confirmSend()}
-                  className="mt-3 rounded-md bg-[#3f6e4a] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#335a3c] disabled:opacity-50"
-                >
-                  Send invitations
-                </button>
-              </section>
+              <ConfirmPanel state={state} busy={busy} onConfirm={(ack) => void confirmSend(ack)} />
             )}
             {!!state.live?.holdingFinal && (
               <div role="status" data-testid="hold-banner" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-medium text-amber-900">
@@ -570,7 +557,7 @@ export default function Home() {
 
             {/* Summary cards */}
             {summary && (
-              <section aria-label="Summary" className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+              <section aria-label="Summary" className={`grid grid-cols-2 gap-4 sm:grid-cols-3 ${live ? "lg:grid-cols-6" : "lg:grid-cols-5"}`}>
                 <StatCard testId="stat-invited" label="Invited" value={summary.invited} sub={`${summary.awaiting} awaiting a clear answer`} tone="bg-stone-400" />
                 <StatCard
                   testId="stat-attending"
@@ -606,6 +593,7 @@ export default function Home() {
                     {summary.final ? "seated vs venue capacity" : overCap ? "over capacity: waitlist applies at close" : "of venue capacity"}
                   </div>
                 </div>
+                {live && <DeliveryCard counts={live.counts} />}
               </section>
             )}
 
@@ -629,6 +617,7 @@ export default function Home() {
                               <th className="py-2 pr-3 text-right font-medium">Party</th>
                               <th className="py-2 pr-3 font-medium">Dietary</th>
                               <th className="py-2 text-right font-medium">Emails</th>
+                              {live && <th className="py-2 pl-3 font-medium">Last email</th>}
                             </tr>
                           </thead>
                           <tbody>
@@ -644,6 +633,11 @@ export default function Home() {
                                   <button type="button" className="text-left hover:underline" aria-label={`Open ${g.name}'s thread`}>
                                     {g.name}
                                   </button>
+                                  {live?.bounced.includes(g.id) && (
+                                    <span data-testid="bounce-flag" className="ml-2 rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white" title="An email to this guest bounced: check the address">
+                                      ⚠ bounced
+                                    </span>
+                                  )}
                                   {g.vip && (
                                     <span className="ml-2 rounded bg-[#a07a3c]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#8a6831]">★ VIP</span>
                                   )}
@@ -654,6 +648,11 @@ export default function Home() {
                                 <td className="py-2 pr-3 text-right tabular-nums">{g.party}</td>
                                 <td className="py-2 pr-3 text-stone-600">{g.dietary.join(", ")}</td>
                                 <td className="py-2 text-right tabular-nums text-stone-600">{g.emailsSent}</td>
+                                {live && (
+                                  <td className="py-2 pl-3">
+                                    <LastEmail state={state} guestId={g.id} />
+                                  </td>
+                                )}
                               </tr>
                             ))}
                           </tbody>
@@ -724,12 +723,16 @@ export default function Home() {
                     <h2 className={sectionTitle}>Outbox</h2>
                     <span className="text-xs text-stone-400">{state.outbox.length} emails, oldest first</span>
                   </div>
-                  <pre
-                    data-testid="outbox"
-                    className="max-h-[70vh] overflow-auto whitespace-pre-wrap rounded-lg bg-stone-50 p-3 font-mono text-xs leading-relaxed text-stone-800"
-                  >
-                    {formatOutbox(state.outbox, state.live?.delivery)}
-                  </pre>
+                  {live ? (
+                    <LiveOutbox state={state} />
+                  ) : (
+                    <pre
+                      data-testid="outbox"
+                      className="max-h-[70vh] overflow-auto whitespace-pre-wrap rounded-lg bg-stone-50 p-3 font-mono text-xs leading-relaxed text-stone-800"
+                    >
+                      {formatOutbox(state.outbox)}
+                    </pre>
+                  )}
                 </section>
               </div>
 

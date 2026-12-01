@@ -120,6 +120,7 @@ interface ThreadItem {
   subject: string;
   body: string;
   note: string;
+  debug?: Record<string, string>;
 }
 
 function threadFor(state: EventState, guestId: string): ThreadItem[] {
@@ -135,12 +136,38 @@ function threadFor(state: EventState, guestId: string): ThreadItem[] {
         direction: "sent" as const,
         subject: d?.subject ?? e.subject,
         body: d?.body ?? e.body,
-        note: live ? (d ? d.note ?? d.state : "not sent yet") : `minute ${e.minute}`,
+        note: live ? (d ? d.status : "not sent yet") : `minute ${e.minute}`,
+        ...(live && d
+          ? {
+              debug: {
+                "Message-ID": d.messageId,
+                "In-Reply-To": d.inReplyTo ?? "—",
+                References: d.references?.join(" ") || "—",
+                "Resend id": d.resendId ?? "—",
+                Status: d.status + (d.bounceReason ? ` (${d.bounceReason})` : ""),
+              },
+            }
+          : {}),
       };
     });
   const received: ThreadItem[] = (live?.inbound ?? [])
     .filter((r) => r.guestId === guestId)
-    .map((r) => ({ key: `r${r.id}`, at: Date.parse(r.received_at), direction: "received" as const, subject: r.subject, body: r.text, note: r.from }));
+    .map((r) => ({
+      key: `r${r.id}`,
+      at: Date.parse(r.received_at),
+      direction: "received" as const,
+      subject: r.subject,
+      body: r.text,
+      note: r.from,
+      debug: {
+        "Message-ID": r.message_id,
+        "In-Reply-To": r.in_reply_to ?? "—",
+        References: r.references.join(" ") || "—",
+        "Resend id": r.email_id,
+        "Mapped by": r.mappedBy ?? "—",
+        Status: r.unread ? "unread" : "read",
+      },
+    }));
   return [...sent, ...received].sort((a, b) => a.at - b.at);
 }
 
@@ -210,6 +237,19 @@ export function GuestSidebar(props: {
                 </div>
                 <div className="mt-1 font-medium text-stone-800">{t.subject}</div>
                 <p className="mt-1 whitespace-pre-wrap text-stone-700">{t.body}</p>
+                {t.debug && (
+                  <details data-testid="debug" className="mt-2 text-[11px] text-stone-500">
+                    <summary className="cursor-pointer">Debug</summary>
+                    <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-2 font-mono">
+                      {Object.entries(t.debug).map(([k, v]) => (
+                        <div key={k} className="contents">
+                          <dt className="text-stone-400">{k}</dt>
+                          <dd className="break-all">{v}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </details>
+                )}
               </li>
             ))}
           </ol>
@@ -293,5 +333,144 @@ function ActionCard({ action, onDecide }: { action: Action; onDecide: (id: strin
         </button>
       </div>
     </div>
+  );
+}
+
+/* ---------------------------------------------------------------- delivery status UI (live mode only) */
+
+type Delivery = LiveStatus["delivery"][number];
+
+const CHIP: Record<string, string> = {
+  delivered: "bg-emerald-100 text-emerald-900",
+  sent: "bg-sky-100 text-sky-900",
+  queued: "bg-stone-100 text-stone-700",
+  "paused (quota)": "bg-amber-100 text-amber-900",
+  delayed: "bg-amber-100 text-amber-900",
+  bounced: "bg-rose-600 text-white",
+  failed: "bg-rose-600 text-white",
+};
+
+export function StatusChip({ status }: { status: string }) {
+  return (
+    <span data-testid="status-chip" className={`inline-flex shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold ${CHIP[status] ?? "bg-white text-stone-500 ring-1 ring-stone-300"}`}>
+      {status}
+    </span>
+  );
+}
+
+const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+/** Time to show next to an email: its delivery event, else when it was sent, else its scheduled live minute. */
+function emailTime(d: Delivery | undefined, minute: number, t0: number | null): string {
+  if (d?.statusAt) return clock(Date.parse(d.statusAt));
+  if (d?.sentAt) return clock(d.sentAt);
+  return t0 ? `due ${clock(t0 + minute * 60_000)}` : `minute ${minute}`;
+}
+
+export function QuotaBreakdown({ quota }: { quota: LiveStatus["quota"] }) {
+  return (
+    <span data-testid="quota-breakdown" className="text-xs text-stone-500">
+      ({quota.sent} sent · {quota.received} received)
+    </span>
+  );
+}
+
+export function DeliveryCard({ counts }: { counts: LiveStatus["counts"] }) {
+  return (
+    <div data-testid="delivery-card" className={`${card} relative overflow-hidden p-4`}>
+      <div className="absolute inset-x-0 top-0 h-1 bg-sky-500" aria-hidden />
+      <div className="text-xs font-medium uppercase tracking-wide text-stone-500">Email delivery</div>
+      <div className="mt-2 text-sm font-semibold tabular-nums text-stone-900">
+        Sent {counts.sent} · Delivered {counts.delivered} · Bounced{" "}
+        <span className={counts.bounced > 0 ? "text-rose-700" : ""}>{counts.bounced}</span>
+      </div>
+      <div className="mt-1 text-xs text-stone-500">from Resend delivery events</div>
+    </div>
+  );
+}
+
+/** The guest's most recent email and its status, for the guest table. */
+export function LastEmail({ state, guestId }: { state: EventState; guestId: string }) {
+  const last = [...state.outbox].reverse().find((e) => e.guest_id === guestId && e.kind !== "escalation" && e.kind !== "final");
+  if (!last || !state.live) return <span className="text-stone-400">—</span>;
+  const d = state.live.delivery[last.id];
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span className="text-xs text-stone-500">{last.kind}</span>
+      <StatusChip status={d?.status ?? "queued"} />
+    </span>
+  );
+}
+
+export function LiveOutbox({ state }: { state: EventState }) {
+  const live = state.live;
+  if (!live) return null;
+  return (
+    <ol data-testid="outbox" className="max-h-[70vh] space-y-2 overflow-auto">
+      {state.outbox.length === 0 && <li className="text-sm text-stone-500">(no emails yet)</li>}
+      {state.outbox.map((e) => {
+        const d = live.delivery[e.id];
+        return (
+          <li key={e.id} data-testid="outbox-item" className="rounded-lg bg-stone-50 p-3 text-xs ring-1 ring-stone-200">
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusChip status={d?.status ?? "queued"} />
+              <span className="font-mono text-stone-500">#{e.id}</span>
+              <span className="text-stone-500">[{e.kind}]</span>
+              <span className="ml-auto text-stone-500">{emailTime(d, e.minute, live.confirmedAt)}</span>
+            </div>
+            <div className="mt-1 text-stone-700">To: {d?.to ?? e.to}</div>
+            <div className="font-medium text-stone-900">Subject: {d?.subject ?? e.subject}</div>
+            {d?.bounceReason && <div className="mt-1 text-rose-700">Bounce: {d.bounceReason}</div>}
+            {d?.resendId && <div className="mt-1 font-mono text-[11px] text-stone-500">Resend id {d.resendId}</div>}
+            <details className="mt-1">
+              <summary className="cursor-pointer text-stone-500">Body</summary>
+              <pre className="mt-1 whitespace-pre-wrap font-mono text-stone-800">{d?.body ?? e.body}</pre>
+            </details>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+export function ConfirmPanel(props: { state: EventState; busy: boolean; onConfirm: (acknowledgeQuota: boolean) => void }) {
+  const live = props.state.live;
+  const [ack, setAck] = useState(false);
+  if (!live) return null;
+  const n = live.sendableGuests;
+  const over = n > live.quota.left;
+  return (
+    <section data-testid="confirm-panel" className="rounded-xl border border-amber-300 bg-amber-50 p-4 shadow-sm">
+      <p className="font-medium text-stone-900">Send invitations to {n} guests at their listed addresses?</p>
+      <p className="mt-1 text-sm text-stone-600">
+        Uses {n} of {live.quota.left} emails left today. Nothing is emailed until you confirm; the RSVP clock starts then.
+      </p>
+      <ul data-testid="recipients" className="mt-2 max-h-40 overflow-auto rounded-md bg-white p-2 text-sm ring-1 ring-amber-200">
+        {live.recipients.map((r) => (
+          <li key={r.guest_id} className={r.test ? "text-stone-400" : "text-stone-800"}>
+            <span className="font-mono text-xs text-stone-500">{r.guest_id}</span> {r.name} · {r.email}
+            {r.test && " (test address, not sent)"}
+          </li>
+        ))}
+      </ul>
+      {over && (
+        <div data-testid="quota-warning" className="mt-2 rounded-md border border-rose-300 bg-rose-50 p-2 text-sm text-rose-900">
+          <p>Only {live.quota.left} can go out today; the rest queue until the quota resets, which may be after the RSVP window closes.</p>
+          <label className="mt-1 flex items-center gap-2 font-medium">
+            <input type="checkbox" data-testid="quota-ack" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+            I understand some invitations will be sent later
+          </label>
+        </div>
+      )}
+      <button
+        type="button"
+        data-testid="confirm-send"
+        disabled={props.busy || (over && !ack)}
+        onClick={() => props.onConfirm(over && ack)}
+        className="mt-3 rounded-md bg-[#3f6e4a] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#335a3c] disabled:opacity-50"
+      >
+        Send invitations
+      </button>
+    </section>
   );
 }
