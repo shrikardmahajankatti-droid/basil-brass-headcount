@@ -563,6 +563,15 @@ export async function decideAction(runId: string, actionId: string, req: Request
   });
 }
 
+/** Marks a reply read (the run's own replies, else the unmatched ones). */
+export async function markReplyRead(runId: string, replyId: string) {
+  const run = await loadLiveRun(runId);
+  const { store } = liveDeps();
+  const found = (await store.markRead(run.runId, replyId)) || (await store.markRead("unmatched", replyId));
+  if (!found) throw new HttpError(404, `No reply ${replyId}`);
+  return { ok: true, replyId, unread: false };
+}
+
 /** POST /api/webhooks/resend: verify, fetch, map, store. */
 export async function receiveWebhook(req: Request) {
   const declared = Number(req.headers.get("content-length") ?? 0);

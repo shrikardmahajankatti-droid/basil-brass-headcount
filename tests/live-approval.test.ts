@@ -294,3 +294,22 @@ describe("close with pending approvals", () => {
     expect(transport.sent.filter((m) => m.subject === "[EV-01] Final headcount")).toHaveLength(1);
   });
 });
+
+describe("read state", () => {
+  it("marks a run reply or an unmatched reply read; unknown ids are 404", async () => {
+    const { POST: markRead } = await import("@/app/api/events/[runId]/inbound/[replyId]/read/route");
+    const runId = await liveRun();
+    await replyFrom("diya@gmail.com", "maybe");
+    await replyFrom("stranger@gmail.com", "hello");
+    const s = await state(runId);
+    expect(s.live.inbound.map((r) => r.unread)).toEqual([true]);
+    expect(s.live.unmatched.map((r) => r.unread)).toEqual([true]);
+    const call = (id: string) =>
+      markRead(new Request(`${BASE}/x`, { method: "POST" }), { params: Promise.resolve({ runId, replyId: id }) });
+    expect((await call(s.live.inbound[0].id)).status).toBe(200);
+    expect((await call(s.live.unmatched[0].id)).status).toBe(200);
+    expect((await call("nope")).status).toBe(404);
+    const after = await state(runId);
+    expect([...after.live.inbound, ...after.live.unmatched].some((r) => r.unread)).toBe(false);
+  });
+});

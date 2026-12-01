@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { SAMPLE_REPLIES } from "@/lib/sample-data";
 import type { Email, ParsedReply } from "@/lib/types";
 import { ruleChecks, summarise, type CheckResult, type EventState } from "@/app/_dashboard/checks";
+import { GuestSidebar, ModePill, QuotaMeter, RepliesFeed, UnreadBadge, type Decision } from "@/app/_dashboard/live-ui";
+import type { InboundReply } from "@/lib/mail/live-store";
 
 interface ReplyResult {
   ok: boolean;
@@ -90,6 +92,7 @@ export default function Home() {
   const [demoLog, setDemoLog] = useState<string[]>([]);
   const [demoRunning, setDemoRunning] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [selectedGuest, setSelectedGuest] = useState<string | null>(null);
   const demoCancel = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -116,12 +119,13 @@ export default function Home() {
     }
   }, [refresh]);
 
-  // Poll every second while the event is open.
+  // Poll every second while the event is open (demo). Live runs poll every 5 s, open or closed, for new replies.
+  const isLive = !!state?.live;
   useEffect(() => {
-    if (!runId || state?.status !== "open") return;
-    const t = setInterval(() => void refresh(runId), 1000);
+    if (!runId || (!isLive && state?.status !== "open")) return;
+    const t = setInterval(() => void refresh(runId), isLive ? 5000 : 1000);
     return () => clearInterval(t);
-  }, [runId, state?.status, refresh]);
+  }, [runId, state?.status, isLive, refresh]);
 
   // Live mode: the open page ticks its run every 30 s (sends whatever the engine says is due) until nothing is queued.
   const liveTicking = !!state?.live?.confirmed && (state.status === "open" || state.live.queued > 0);
@@ -254,6 +258,51 @@ export default function Home() {
     setDemoRunning(false);
   }
 
+  /** Live mode: mark replies read locally at once, then on the server. */
+  function markRead(ids: string[]) {
+    if (!runId || ids.length === 0) return;
+    const ids_ = new Set(ids);
+    setState((s) =>
+      s?.live
+        ? {
+            ...s,
+            live: {
+              ...s.live,
+              inbound: s.live.inbound.map((r) => (ids_.has(r.id) ? { ...r, unread: false } : r)),
+              unmatched: s.live.unmatched.map((r) => (ids_.has(r.id) ? { ...r, unread: false } : r)),
+            },
+          }
+        : s,
+    );
+    for (const id of ids) void fetch(`/api/events/${runId}/inbound/${encodeURIComponent(id)}/read`, { method: "POST" }).catch(() => undefined);
+  }
+
+  function openGuest(guestId: string) {
+    setSelectedGuest(guestId);
+    markRead((state?.live?.inbound ?? []).filter((r) => r.guestId === guestId && r.unread).map((r) => r.id));
+  }
+
+  function openReply(r: InboundReply) {
+    markRead([r.id]);
+    if (r.guestId) setSelectedGuest(r.guestId);
+  }
+
+  async function decide(actionId: string, d: Decision): Promise<string | null> {
+    if (!runId) return "No event loaded";
+    try {
+      const res = await fetch(`/api/events/${runId}/actions/${encodeURIComponent(actionId)}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(d),
+      });
+      const data = (await res.json()) as { ok: boolean; error?: string };
+      await refresh(runId);
+      return data.ok ? null : data.error ?? `Failed (HTTP ${res.status})`;
+    } catch {
+      return "Could not reach the server";
+    }
+  }
+
   async function copyFinal() {
     if (!state?.finalReport) return;
     try {
@@ -274,18 +323,36 @@ export default function Home() {
   const failed = checks.filter((c) => c.result === "fail").length;
   const waiting = checks.filter((c) => c.result === "pending").length;
   const overCap = summary ? summary.headcount > summary.capacity : false;
+  const live = state?.live;
+  const feed = live ? [...live.inbound, ...live.unmatched] : [];
+  const unread = feed.filter((r) => r.unread).length;
+  const guestName = (id: string | null) => {
+    const g = state?.guests.find((x) => x.id === id);
+    return g ? `${g.name} (${g.id})` : id ?? "";
+  };
 
   return (
     <div className="min-h-screen">
-      <header className="border-b border-stone-200 bg-white">
+      <header className={`border-b border-stone-200 bg-white${live ? " sticky top-0 z-30" : ""}`}>
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6">
           <div>
             <h1 className="text-xl font-semibold tracking-tight">
               Basil <span className="text-[#a07a3c]">&amp;</span> Brass Headcount
             </h1>
-            <p className="text-xs text-stone-500">RSVP dashboard · demo mode: virtual clock, in-app outbox, real RSVP logic</p>
+            <p className="text-xs text-stone-500">
+              {live
+                ? "RSVP dashboard · live mode: real email via Resend, real-time clock, replies need your approval"
+                : "RSVP dashboard · demo mode: virtual clock, in-app outbox, real RSVP logic"}
+            </p>
           </div>
-          <nav className="flex gap-2 text-sm">
+          <nav className="flex flex-wrap items-center gap-2 text-sm">
+            {live && (
+              <>
+                <ModePill />
+                <QuotaMeter quota={live.quota} />
+                <UnreadBadge count={unread} onClick={() => document.getElementById("replies-feed")?.scrollIntoView({ behavior: "smooth" })} />
+              </>
+            )}
             <a className="rounded-md border border-stone-300 px-3 py-1.5 text-stone-700 hover:bg-stone-50" href="/api/template">Template .xlsx</a>
             <a className="rounded-md border border-stone-300 px-3 py-1.5 text-stone-700 hover:bg-stone-50" href="/api/sample">Sample .xlsx</a>
           </nav>
@@ -312,19 +379,21 @@ export default function Home() {
               }}
               className="text-sm text-stone-600 file:mr-3 file:rounded-md file:border-0 file:bg-[#3f6e4a] file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-white hover:file:bg-[#335a3c]"
             />
-            <label className="flex items-center gap-2 text-sm text-stone-600">
-              Clock
-              <select
-                data-testid="speed"
-                value={speed}
-                onChange={(e) => setSpeed(Number(e.target.value))}
-                className="rounded-md border border-stone-300 bg-white px-2 py-1.5 text-sm"
-              >
-                {SPEEDS.map((s) => (
-                  <option key={s.value} value={s.value}>{s.label}</option>
-                ))}
-              </select>
-            </label>
+            {!live && (
+              <label className="flex items-center gap-2 text-sm text-stone-600">
+                Clock
+                <select
+                  data-testid="speed"
+                  value={speed}
+                  onChange={(e) => setSpeed(Number(e.target.value))}
+                  className="rounded-md border border-stone-300 bg-white px-2 py-1.5 text-sm"
+                >
+                  {SPEEDS.map((s) => (
+                    <option key={s.value} value={s.value}>{s.label}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             <div className="ml-auto flex gap-2">
               <button
                 type="button"
@@ -397,7 +466,7 @@ export default function Home() {
                     </div>
                     <div className="mt-1 truncate text-lg font-semibold text-stone-900">{state.event?.event_name}</div>
                     <div className="text-xs text-stone-500">
-                      Speed {state.speed === 0 ? "manual" : `${state.speed} virtual min per real min`} · reminders every{" "}
+                      {state.live ? "Real time" : <>Speed {state.speed === 0 ? "manual" : `${state.speed} virtual min per real min`}</>} · reminders every{" "}
                       {state.event?.reminder_gap_minutes} min · host {state.event?.host_email}
                     </div>
                   </div>
@@ -548,10 +617,17 @@ export default function Home() {
                           </thead>
                           <tbody>
                             {state.guests.map((g) => (
-                              <tr key={g.id} data-testid={`guest-${g.id}`} className="border-t border-stone-100 hover:bg-stone-50">
+                              <tr
+                                key={g.id}
+                                data-testid={`guest-${g.id}`}
+                                onClick={() => openGuest(g.id)}
+                                className={`cursor-pointer border-t border-stone-100 hover:bg-stone-50${selectedGuest === g.id ? " bg-stone-50" : ""}`}
+                              >
                                 <td className="py-2 pr-3 font-mono text-xs text-stone-500">{g.id}</td>
                                 <td className="py-2 pr-3">
-                                  {g.name}
+                                  <button type="button" className="text-left hover:underline" aria-label={`Open ${g.name}'s thread`}>
+                                    {g.name}
+                                  </button>
                                   {g.vip && (
                                     <span className="ml-2 rounded bg-[#a07a3c]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#8a6831]">★ VIP</span>
                                   )}
@@ -571,7 +647,7 @@ export default function Home() {
 
                     {/* Reply form */}
                     <section className={`${card} p-4`}>
-                      <h2 className={`${sectionTitle} mb-3`}>Simulate a guest reply</h2>
+                      <h2 className={`${sectionTitle} mb-3`}>{live ? "Record a reply yourself (e.g. by phone)" : "Simulate a guest reply"}</h2>
                       <form onSubmit={(e) => void onSend(e)} className="space-y-2" data-testid="reply-form">
                         <div className="flex flex-wrap gap-2">
                           <label className="sr-only" htmlFor="reply-guest">Guest</label>
@@ -642,6 +718,8 @@ export default function Home() {
               </div>
 
               <div className="space-y-6">
+                {live && <RepliesFeed replies={feed} guestName={guestName} onOpen={openReply} />}
+
                 {/* Scoreboard */}
                 <section data-testid="scoreboard" className={`${card} p-4`} aria-labelledby="checks-h">
                   <div className="mb-3 flex items-baseline justify-between gap-2">
@@ -705,6 +783,9 @@ export default function Home() {
           </>
         )}
       </main>
+      {state && selectedGuest && (
+        <GuestSidebar state={state} guestId={selectedGuest} onClose={() => setSelectedGuest(null)} onDecide={decide} />
+      )}
     </div>
   );
 }

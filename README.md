@@ -266,6 +266,15 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
     sent". The next tick after the last approval/reject sends them. `ignore`: close emails go out on time and a reply
     approved after the Final headcount was sent is recorded as late (it does not change the report). The Final
     headcount and escalations are never approved by hand, and nothing is ever sent to the caterer.
+41. **Live UI, same page.** Live runs add a sticky header with a `LIVE` pill, the quota meter ("37/100 today") and
+    an unread-replies badge; a Replies feed (newest first, unread dot, `unmatched` tag, relative time); and a guest
+    sidebar (click a guest row) with the whole thread oldest first, the parsed status, and Approve / Edit / Reject.
+    Viewing a reply in the feed or opening its guest marks it read. The page polls every 5 s and ticks every 30 s.
+    The pill only appears for live runs: in demo mode the page renders pixel-for-pixel as before (checked by
+    screenshot diff), and the sidebar shows the in-app emails.
+42. **The live UI is tested against a mocked live state** (`e2e/live-ui.spec.ts` routes `GET /api/events/{runId}`
+    and the read endpoint), because a real live run needs a Resend account and Redis. The server side of the same
+    flows is covered by the vitest suites.
 
 ## Architecture
 

@@ -207,6 +207,15 @@ export async function drainQueue(runId: string, outbox: Email[], deps: LiveDeps)
   return { sent, paused: false, stoppedBy: "empty" };
 }
 
+export interface DeliveryInfo {
+  state: LedgerEntry["state"];
+  note: string | null;
+  sentAt?: number | null;
+  /** Approved follow-ups are sent threaded, with the host's edits. */
+  subject?: string;
+  body?: string;
+}
+
 export interface LiveStatus {
   mode: "live";
   confirmed: boolean;
@@ -217,12 +226,14 @@ export interface LiveStatus {
   queued: number;
   failed: { key: string; to: string; subject: string; error: string | null }[];
   /** Ledger state per engine email id, for the outbox view. */
-  delivery: Record<number, { state: LedgerEntry["state"]; note: string | null }>;
+  delivery: Record<number, DeliveryInfo>;
   pendingAtClose: "hold" | "ignore";
   /** Replies awaiting approval that are holding the close emails (0 = not holding). */
   holdingFinal: number;
   actions: Action[];
   inbound: InboundReply[];
+  /** Replies that matched no run (newest 50, all events). */
+  unmatched: InboundReply[];
 }
 
 /** Pending, on-time replies (they count toward the headcount once approved). */
@@ -236,18 +247,27 @@ export async function liveStatus(
   closed = false,
 ): Promise<LiveStatus> {
   const date = utcDate(deps.now());
-  const [ledger, used, paused, actions, inbound] = await Promise.all([
+  const [ledger, used, paused, actions, inbound, unmatched] = await Promise.all([
     deps.store.getLedger(runId),
     deps.store.quotaUsed(date),
     deps.store.isPaused(date),
     deps.store.listActions(runId),
     deps.store.listInbound(runId),
+    deps.store.listInbound("unmatched"),
   ]);
   const finalQueued = Object.values(ledger).some((e) => e.kind === "final");
   const blocking = blockingActions(actions).length;
   const entries = Object.values(ledger);
   const delivery: LiveStatus["delivery"] = {};
-  for (const e of entries) delivery[e.engineId] = { state: e.state, note: e.lastError };
+  for (const e of entries) {
+    delivery[e.engineId] = {
+      state: e.state,
+      note: e.lastError,
+      ...(e.sentAt ? { sentAt: e.sentAt } : {}),
+      ...(e.subjectOverride ? { subject: e.subjectOverride } : {}),
+      ...(e.bodyOverride ? { body: e.bodyOverride } : {}),
+    };
+  }
   return {
     mode: "live",
     confirmed: confirmedAt !== null,
@@ -261,5 +281,6 @@ export async function liveStatus(
     holdingFinal: closed && pendingAtClose() === "hold" && !finalQueued ? blocking : 0,
     actions,
     inbound,
+    unmatched: unmatched.slice(-50),
   };
 }

@@ -1,0 +1,163 @@
+/**
+ * Live-mode UI against a mocked live event (network routes), so no Resend account or Redis is needed.
+ * The JSON matches GET /api/events/{runId} for a confirmed live run.
+ */
+import { expect, test, type Page } from "@playwright/test";
+import { clarificationBody } from "../lib/strings";
+
+const RUN = "11111111-2222-4333-8444-555555555555";
+const EVENT_NAME = "Basil & Brass Diwali Dinner";
+const T0 = Date.now() - 10 * 60_000;
+
+function liveState() {
+  const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
+  return {
+    ok: true,
+    runId: RUN,
+    eventId: "EV-01",
+    status: "open",
+    virtualNow: 10,
+    window: 45,
+    speed: 1,
+    event: { event_id: "EV-01", event_name: EVENT_NAME, venue_capacity: 5, host_email: "host@stackin4u.shop", reminder_gap_minutes: 15, rsvp_window_minutes: 45 },
+    guests: [
+      { id: "G001", name: "Aarav Mehta", email: "aarav@gmail.com", vip: true, status: "INVITED", party: 0, dietary: [], emailsSent: 1 },
+      { id: "G002", name: "Diya Sharma", email: "diya@gmail.com", vip: false, status: "INVITED", party: 0, dietary: [], emailsSent: 1 },
+    ],
+    outbox: [
+      { id: 1, minute: 0, to: "aarav@gmail.com", subject: `[EV-01] RSVP: ${EVENT_NAME}`, body: "Hi Aarav Mehta,\n\nYou're invited", kind: "invite", guest_id: "G001" },
+      { id: 2, minute: 0, to: "diya@gmail.com", subject: `[EV-01] RSVP: ${EVENT_NAME}`, body: "Hi Diya Sharma,\n\nYou're invited", kind: "invite", guest_id: "G002" },
+    ],
+    finalReport: null,
+    replies: [],
+    live: {
+      mode: "live",
+      confirmed: true,
+      confirmedAt: T0,
+      sendableGuests: 2,
+      quota: { date: "2026-12-01", used: 37, limit: 100, left: 63, paused: false },
+      queued: 0,
+      failed: [],
+      delivery: { 1: { state: "sent", note: null, sentAt: T0 }, 2: { state: "sent", note: null, sentAt: T0 } },
+      pendingAtClose: "hold",
+      holdingFinal: 0,
+      actions: [
+        {
+          actionId: "act-1",
+          replyId: "rep-1",
+          runId: RUN,
+          guestId: "G002",
+          parsed: { intent: "maybe", plus_ones: 0, dietary: [] },
+          parser: "rules",
+          proposedStatus: "CLARIFYING",
+          draftEmail: { kind: "clarification", subject: `Re: [EV-01] RSVP: ${EVENT_NAME}`, body: clarificationBody("Diya Sharma", EVENT_NAME) },
+          state: "pending",
+          receivedAt: iso(5 * 60_000),
+          atMinute: 5,
+          late: false,
+          createdAt: Date.now(),
+        },
+      ],
+      inbound: [
+        {
+          id: "rep-1",
+          runId: RUN,
+          guestId: "G002",
+          from: "diya@gmail.com",
+          subject: `Re: [EV-01] RSVP: ${EVENT_NAME}`,
+          text: "maybe, let me check my calendar",
+          received_at: iso(5 * 60_000),
+          message_id: "<r1@mail.gmail.com>",
+          in_reply_to: null,
+          references: [],
+          unread: true,
+          email_id: "e1",
+        },
+      ],
+      unmatched: [
+        {
+          id: "rep-2",
+          runId: null,
+          guestId: null,
+          from: "stranger@gmail.com",
+          subject: "hello",
+          text: "who is this?",
+          received_at: iso(2 * 60_000),
+          message_id: "<r2@mail.gmail.com>",
+          in_reply_to: null,
+          references: [],
+          unread: true,
+          email_id: "e2",
+        },
+      ],
+    },
+  };
+}
+
+async function mockLiveRun(page: Page) {
+  const state = liveState();
+  const reads: string[] = [];
+  await page.route(`**/api/events/${RUN}/inbound/*/read`, async (route) => {
+    const id = decodeURIComponent(route.request().url().split("/inbound/")[1].split("/")[0]);
+    reads.push(id);
+    for (const r of [...state.live.inbound, ...state.live.unmatched]) if (r.id === id) r.unread = false;
+    await route.fulfill({ json: { ok: true, replyId: id, unread: false } });
+  });
+  await page.route(`**/api/events/${RUN}/tick`, (route) => route.fulfill({ json: { ok: true, runId: RUN } }));
+  await page.route(`**/api/events/${RUN}`, (route) => route.fulfill({ json: state }));
+  await page.goto(`/?run=${RUN}`);
+  return { state, reads };
+}
+
+test("live mode: header shows the mode pill, quota meter and unread badge", async ({ page }) => {
+  await mockLiveRun(page);
+  await expect(page.getByTestId("mode-pill")).toBeVisible();
+  await expect(page.getByTestId("quota-meter")).toHaveText("37/100 today");
+  await expect(page.getByTestId("unread-badge")).toHaveText("2");
+  await expect(page.getByTestId("feed-item")).toHaveCount(2);
+  await expect(page.getByTestId("feed-item").first()).toContainText("stranger@gmail.com"); // newest first
+  await expect(page.getByTestId("unmatched-tag")).toHaveCount(1);
+});
+
+test("clicking a guest row opens the sidebar with the thread and the pending approval", async ({ page }) => {
+  await mockLiveRun(page);
+  await page.getByTestId("guest-G002").click();
+  const sidebar = page.getByTestId("sidebar");
+  await expect(sidebar).toBeVisible();
+  await expect(sidebar).toContainText("Diya Sharma");
+  await expect(sidebar.getByTestId("thread-item")).toHaveCount(2);
+  await expect(sidebar.getByTestId("thread-item").nth(0)).toHaveAttribute("data-direction", "sent");
+  await expect(sidebar.getByTestId("thread-item").nth(1)).toContainText("maybe, let me check my calendar");
+  await expect(sidebar.getByTestId("action-act-1")).toContainText(`Re: [EV-01] RSVP: ${EVENT_NAME}`);
+  await expect(sidebar.getByTestId("approve")).toBeVisible();
+  await sidebar.getByTestId("edit").click();
+  await expect(sidebar.getByTestId("edit-body")).toHaveValue(clarificationBody("Diya Sharma", EVENT_NAME));
+  await page.screenshot({ path: "screenshots/05-live-sidebar.png", fullPage: false });
+  await page.keyboard.press("Escape");
+  await expect(sidebar).toHaveCount(0);
+});
+
+test("clicking a feed item marks it read and clears it from the unread badge", async ({ page }) => {
+  const { reads } = await mockLiveRun(page);
+  await expect(page.getByTestId("unread-badge")).toHaveText("2");
+  await page.getByTestId("feed-item").filter({ hasText: "Diya Sharma" }).click();
+  await expect(page.getByTestId("unread-badge")).toHaveText("1");
+  await expect(page.getByTestId("sidebar")).toContainText("Diya Sharma");
+  expect(reads).toEqual(["rep-1"]);
+  await page.getByTestId("sidebar-close").click();
+  await page.getByTestId("feed-item").filter({ hasText: "stranger@gmail.com" }).click();
+  await expect(page.getByTestId("unread-badge")).toHaveText("0");
+  await expect(page.getByTestId("unread-dot")).toHaveCount(0);
+});
+
+test("demo mode shows none of the live controls", async ({ page }) => {
+  await page.goto("/");
+  await page.getByTestId("speed").selectOption("0");
+  await page.getByTestId("load-sample").click();
+  await expect(page.getByTestId("guests")).toBeVisible();
+  for (const id of ["mode-pill", "quota-meter", "unread-badge", "feed", "confirm-panel"]) {
+    await expect(page.getByTestId(id)).toHaveCount(0);
+  }
+  await page.getByTestId("guest-G001").click();
+  await expect(page.getByTestId("sidebar")).toContainText("Aarav Mehta");
+});

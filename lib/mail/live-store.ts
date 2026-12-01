@@ -98,6 +98,8 @@ export interface LiveStore {
   hasClaim(key: string): Promise<boolean>;
   saveInbound(scope: string, reply: InboundReply): Promise<void>;
   listInbound(scope: string): Promise<InboundReply[]>;
+  /** Marks one stored reply read; false if it is not in that scope. */
+  markRead(scope: string, replyId: string): Promise<boolean>;
   saveAction(runId: string, action: Action): Promise<void>;
   listActions(runId: string): Promise<Action[]>;
   /** Returns true if the lock was taken. */
@@ -175,6 +177,12 @@ export class RedisLiveStore implements LiveStore {
   async listInbound(scope: string) {
     const all = ((await this.r.hgetall<Record<string, InboundReply>>(`replies:${scope}`)) ?? {}) as Record<string, InboundReply>;
     return sortReplies(Object.values(all));
+  }
+  async markRead(scope: string, replyId: string) {
+    const r = await this.r.hget<InboundReply>(`replies:${scope}`, replyId);
+    if (!r) return false;
+    if (r.unread) await this.r.hset(`replies:${scope}`, { [replyId]: { ...r, unread: false } });
+    return true;
   }
   async saveAction(runId: string, a: Action) {
     await this.r.hset(`actions:${runId}`, { [a.actionId]: a });
@@ -268,6 +276,12 @@ export class MemoryLiveStore implements LiveStore {
   }
   async listInbound(scope: string) {
     return sortReplies(structuredClone([...(this.inbound.get(scope)?.values() ?? [])]));
+  }
+  async markRead(scope: string, replyId: string) {
+    const r = this.inbound.get(scope)?.get(replyId);
+    if (!r) return false;
+    r.unread = false;
+    return true;
   }
   async saveAction(runId: string, a: Action) {
     const m = this.actions.get(runId) ?? new Map<string, Action>();
