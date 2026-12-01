@@ -46,13 +46,14 @@ return cur`;
 function aliasOf(run: RunRecord): string | null {
   return run.kind === "valid" && run.roster.event.event_id ? run.roster.event.event_id : null;
 }
-const k = {
-  run: (id: string) => `bb:run:${id}`,
-  replies: (id: string) => `bb:replies:${id}`,
-  seq: (id: string) => `bb:seq:${id}`,
-  offset: (id: string) => `bb:offset:${id}`,
-  event: (eventId: string) => `bb:event:${eventId.toUpperCase()}`,
-};
+/** Redis key names. STORE_PREFIX (default "") lets two projects share one database; "" keeps the original keys. */
+export const keysFor = (prefix = "") => ({
+  run: (id: string) => `${prefix}bb:run:${id}`,
+  replies: (id: string) => `${prefix}bb:replies:${id}`,
+  seq: (id: string) => `${prefix}bb:seq:${id}`,
+  offset: (id: string) => `${prefix}bb:offset:${id}`,
+  event: (eventId: string) => `${prefix}bb:event:${eventId.toUpperCase()}`,
+});
 
 /** Redis failed twice (error or timeout). Routes turn this into a JSON 503. */
 export class StorageUnavailableError extends Error {
@@ -79,11 +80,13 @@ const DEFAULT_TIMEOUT_MS = 4000;
 export class RedisStore implements Store {
   readonly backend = "redis" as const;
   private readonly timeoutMs: number;
+  private readonly k: ReturnType<typeof keysFor>;
   constructor(
     private readonly redis: RedisLike,
-    opts: { timeoutMs?: number } = {},
+    opts: { timeoutMs?: number; prefix?: string } = {},
   ) {
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.k = keysFor(opts.prefix ?? "");
   }
 
   /** One Redis call with a timeout; retried once if `retry`, then StorageUnavailableError. */
@@ -109,14 +112,14 @@ export class RedisStore implements Store {
   }
 
   async saveRun(run: RunRecord) {
-    await this.call(() => this.redis.set(k.run(run.runId), run, { ex: TTL_SECONDS }));
+    await this.call(() => this.redis.set(this.k.run(run.runId), run, { ex: TTL_SECONDS }));
     const alias = aliasOf(run);
-    if (alias) await this.call(() => this.redis.set(k.event(alias), run.runId, { ex: TTL_SECONDS }));
+    if (alias) await this.call(() => this.redis.set(this.k.event(alias), run.runId, { ex: TTL_SECONDS }));
   }
   async getRun(runId: string) {
     const [run, offset] = await Promise.all([
-      this.call(() => this.redis.get<RunRecord>(k.run(runId))),
-      this.call(() => this.redis.get<number | string>(k.offset(runId))),
+      this.call(() => this.redis.get<RunRecord>(this.k.run(runId))),
+      this.call(() => this.redis.get<number | string>(this.k.offset(runId))),
     ]);
     if (!run) return null;
     if (run.kind === "valid") run.manualOffset = Math.max(run.manualOffset, Number(offset ?? 0) || 0);
@@ -124,25 +127,25 @@ export class RedisStore implements Store {
   }
   async raiseOffset(runId: string, minute: number) {
     // Idempotent (raises to a maximum), so safe to retry.
-    const v = await this.call(() => this.redis.eval(RAISE_SCRIPT, [k.offset(runId)], [String(minute), String(TTL_SECONDS)]));
+    const v = await this.call(() => this.redis.eval(RAISE_SCRIPT, [this.k.offset(runId)], [String(minute), String(TTL_SECONDS)]));
     return Number(v);
   }
   async appendReply(runId: string, reply: Omit<StoredReply, "seq">) {
-    const seq = await this.call(() => this.redis.incr(k.seq(runId))); // a retried INCR only leaves a gap in seq
+    const seq = await this.call(() => this.redis.incr(this.k.seq(runId))); // a retried INCR only leaves a gap in seq
     const stored: StoredReply = { ...reply, seq };
     // Not retried: if a timed-out RPUSH actually landed, a retry would store the reply twice.
-    await this.call(() => this.redis.rpush(k.replies(runId), stored), false);
+    await this.call(() => this.redis.rpush(this.k.replies(runId), stored), false);
     await Promise.all([
-      this.call(() => this.redis.expire(k.seq(runId), TTL_SECONDS)),
-      this.call(() => this.redis.expire(k.replies(runId), TTL_SECONDS)),
+      this.call(() => this.redis.expire(this.k.seq(runId), TTL_SECONDS)),
+      this.call(() => this.redis.expire(this.k.replies(runId), TTL_SECONDS)),
     ]);
     return stored;
   }
   async getReplies(runId: string) {
-    return (await this.call(() => this.redis.lrange<StoredReply>(k.replies(runId), 0, -1))) ?? [];
+    return (await this.call(() => this.redis.lrange<StoredReply>(this.k.replies(runId), 0, -1))) ?? [];
   }
   async latestRunForEvent(eventId: string) {
-    return (await this.call(() => this.redis.get<string>(k.event(eventId)))) ?? null;
+    return (await this.call(() => this.redis.get<string>(this.k.event(eventId)))) ?? null;
   }
 }
 
@@ -200,12 +203,15 @@ export function warnIfMemoryInProduction(backend: Store["backend"], vercelEnv: s
   );
 }
 
+/** STORE_PREFIX env, e.g. "live:" on the basil-brass-live project; "" (default) on the graded project. */
+export const storePrefix = () => process.env.STORE_PREFIX ?? "";
+
 export function getStore(): Store {
   if (globalForStore.__bbStore) return globalForStore.__bbStore;
   const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
   // The client's own retries are off: RedisStore retries once with its own timeout.
-  globalForStore.__bbStore = url && token ? new RedisStore(new Redis({ url, token, retry: false })) : new MemoryStore();
+  globalForStore.__bbStore = url && token ? new RedisStore(new Redis({ url, token, retry: false }), { prefix: storePrefix() }) : new MemoryStore();
   warnIfMemoryInProduction(globalForStore.__bbStore.backend, process.env.VERCEL_ENV);
   return globalForStore.__bbStore;
 }

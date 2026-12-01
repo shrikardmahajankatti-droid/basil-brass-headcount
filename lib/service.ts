@@ -131,6 +131,7 @@ export async function createEvent(req: Request): Promise<{ status: number; body:
     return { status: 422, body: invalidPayload(runId, result.errors, outbox) };
   }
 
+  if (!live) stripAsWritten(result.roster);
   const run: ValidRun = { kind: "valid", runId, roster: result.roster, createdAt, speed, manualOffset: 0 };
   if (live) run.live = { confirmedAt: null };
   await store.saveRun(run);
@@ -148,6 +149,12 @@ export async function createEvent(req: Request): Promise<{ status: number; body:
       ...(run.live ? { live: await liveStatus(runId, run.roster, null, liveDeps()) } : {}),
     },
   };
+}
+
+/** Demo runs keep exactly the pre-live roster shape (the as-written spellings only matter for real sending). */
+function stripAsWritten(roster: Roster) {
+  delete roster.event.host_email_as_written;
+  for (const g of roster.guests) delete g.email_as_written;
 }
 
 function clockOf(run: ValidRun, nowMs: number = Date.now()): number {
@@ -400,10 +407,24 @@ async function ensureActions(run: LiveRun): Promise<Map<string, number>> {
   return repliedAt;
 }
 
-/** Host confirmation: t=0 of the live clock. Idempotent; sends the invites straight away. */
-export async function confirmEvent(runId: string) {
+const ConfirmBody = z.object({ acknowledgeQuota: z.boolean().optional() }).strict();
+
+/**
+ * Host confirmation: t=0 of the live clock. Idempotent; sends the invites straight away. If the invites exceed
+ * today's remaining quota the host must acknowledge that the rest will queue (body { acknowledgeQuota: true }).
+ */
+export async function confirmEvent(runId: string, req?: Request) {
+  const body = ConfirmBody.parse(req ? await readJson(req) : {});
   const run = await loadLiveRun(runId);
   if (run.live.confirmedAt === null) {
+    const status = await liveStatus(run.runId, run.roster, null, liveDeps());
+    if (status.sendableGuests > status.quota.left && !body.acknowledgeQuota) {
+      throw new HttpError(
+        409,
+        `Only ${status.quota.left} can go out today; the rest queue until the quota resets, which may be after the RSVP window closes.`,
+        { needsAcknowledgement: true },
+      );
+    }
     run.live.confirmedAt = liveDeps().now();
     await getStore().saveRun(run);
     await liveDeps().store.addLiveRun(run.runId);

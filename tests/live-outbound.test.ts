@@ -121,7 +121,7 @@ describe("live mode: confirm step", () => {
     const s = await state(runId);
     const testInvite = s.outbox.find((e) => e.to === "test@example.com")!;
     expect(testInvite).toBeDefined();
-    expect(s.live.delivery[testInvite.id]).toEqual({ state: "test_address", note: "not sent (test address)" });
+    expect(s.live.delivery[testInvite.id]).toMatchObject({ state: "test_address", note: "not sent (test address)", status: "not sent (test address)", resendId: null });
     expect(transport.attempts.some((m) => m.to === "test@example.com")).toBe(false);
   });
 
@@ -192,10 +192,12 @@ describe("live mode: quota and failures", () => {
   });
 
   it("stops at the local daily limit before Resend refuses", async () => {
-    await store.addQuota(utcDate(T0), DAILY_LIMIT - 1);
+    await store.addQuota(utcDate(T0), DAILY_LIMIT - 1, "sent");
     const { runId } = await create();
     expect((await create()).live.quota.left).toBe(1);
-    await confirm(post(`/api/events/${runId}/confirm`), ctx(runId));
+    // 3 invites, 1 left today: the host must acknowledge that the rest will queue.
+    const ack = new Request(`${BASE}/api/events/${runId}/confirm`, { method: "POST", body: JSON.stringify({ acknowledgeQuota: true }), headers: { "content-type": "application/json" } });
+    expect((await confirm(ack, ctx(runId))).status).toBe(200);
     const s = await state(runId);
     expect(transport.sent).toHaveLength(1);
     expect(s.live.quota).toMatchObject({ used: DAILY_LIMIT, left: 0, paused: true });

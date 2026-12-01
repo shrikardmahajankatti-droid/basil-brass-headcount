@@ -199,7 +199,7 @@ export async function handleInboundWebhook(
   if (await deps.store.claim(`msg:${messageId}`)) {
     if (hit) await deps.store.appendThread(hit.runId, hit.guestId, messageId);
     // Resend counts received emails against the same daily quota.
-    await deps.store.addQuota(utcDate(deps.now()), 1);
+    await deps.store.addQuota(utcDate(deps.now()), 1, "received");
   }
   await deps.store.claim(`svix:${svixId}`);
   if (hit) {

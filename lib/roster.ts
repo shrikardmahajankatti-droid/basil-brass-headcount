@@ -164,6 +164,7 @@ function validate(guestTable: Table | null, eventTable: Table | null, errors: Ro
           host_email: partial.host_email as string,
           reminder_gap_minutes: ints.reminder_gap_minutes,
           rsvp_window_minutes: ints.rsvp_window_minutes,
+          ...(get("host_email") !== partial.host_email ? { host_email_as_written: get("host_email") } : {}),
         };
       }
     }
@@ -215,7 +216,8 @@ function validate(guestTable: Table | null, eventTable: Table | null, errors: Ro
         ok = false;
       }
       if (ok && missing.length === 0) {
-        guests.push({ guest_id: id, name: cells.name || id, email, vip: vip === true, row });
+        const written = (cells.email ?? "").trim();
+        guests.push({ guest_id: id, name: cells.name || id, email, vip: vip === true, row, ...(written !== email ? { email_as_written: written } : {}) });
       }
     }
   }

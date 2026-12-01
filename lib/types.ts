@@ -13,6 +13,8 @@ export interface Guest {
   vip: boolean;
   /** Spreadsheet row number (JSON input: index + 2). */
   row: number;
+  /** The address exactly as written (trimmed), when it differs from the lowercased `email`. Live runs send to it. */
+  email_as_written?: string;
 }
 
 export interface EventInfo {
@@ -22,6 +24,8 @@ export interface EventInfo {
   host_email: string;
   reminder_gap_minutes: number;
   rsvp_window_minutes: number;
+  /** host_email exactly as written (trimmed), when it differs from the lowercased one. Live runs only. */
+  host_email_as_written?: string;
 }
 
 export interface Roster {

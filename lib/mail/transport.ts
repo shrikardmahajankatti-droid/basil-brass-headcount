@@ -93,10 +93,10 @@ function classify(status: number, name: string): SendFailureKind {
   return "error";
 }
 
-/** Reserved test domains (RFC 2606 / 6761): never sent, to protect the daily quota. */
+/** Reserved test domains (RFC 2606 / 6761) and localhost: never sent, to protect the daily quota. */
 export function isTestAddress(email: string): boolean {
   const domain = email.trim().toLowerCase().split("@").pop() ?? "";
-  if (/(^|\.)example\.(com|org|net)$/.test(domain)) return true;
+  if (domain === "localhost" || /(^|\.)example\.(com|org|net)$/.test(domain)) return true;
   return /\.(test|invalid|example)$/.test(domain);
 }
 

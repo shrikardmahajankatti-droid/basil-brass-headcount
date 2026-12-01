@@ -55,7 +55,7 @@ export function liveDeps(): LiveDeps {
   }
   if (!from) throw new HttpError(503, "Live email mode needs RESEND_FROM (e.g. events@stackin4u.shop). Nothing was sent.");
   cached = {
-    store: new RedisLiveStore(new Redis({ url, token })),
+    store: new RedisLiveStore(new Redis({ url, token }), process.env.STORE_PREFIX ?? ""),
     transport: new ResendTransport({ apiKey, from }),
     from,
     now: Date.now,
@@ -101,6 +101,11 @@ export async function syncLedger(
   const ledger = await deps.store.getLedger(runId);
   const keys = ledgerKeys(runId, outbox);
   const allowed = new Set([roster.event.host_email, ...roster.guests.map((g) => g.email)].map((a) => a.toLowerCase()));
+  // Match on the lowercased address, send to the address exactly as written in the sheet.
+  const asWritten = new Map<string, string>([
+    [roster.event.host_email.toLowerCase(), roster.event.host_email_as_written ?? roster.event.host_email],
+    ...roster.guests.map((g): [string, string] => [g.email.toLowerCase(), g.email_as_written ?? g.email]),
+  ]);
   const toQueue: string[] = [];
   for (let i = 0; i < outbox.length; i++) {
     const e = outbox[i];
@@ -116,7 +121,7 @@ export async function syncLedger(
       minute: e.minute,
       kind: e.kind,
       guestId: e.guest_id,
-      to: e.to,
+      to: asWritten.get(e.to.toLowerCase()) ?? e.to,
       subject: e.subject,
       body: e.body,
       messageId: newMessageId(deps.from),
@@ -183,7 +188,7 @@ export async function drainQueue(runId: string, outbox: Email[], deps: LiveDeps)
       Object.assign(entry, { state: "sent", resendId: res.id, sentAt: deps.now(), lastError: null });
       await deps.store.putLedger(runId, entry);
       await deps.store.dequeue(runId, key);
-      await deps.store.addQuota(date, 1);
+      await deps.store.addQuota(date, 1, "sent");
       if (entry.guestId && entry.kind !== "escalation") await deps.store.appendThread(runId, entry.guestId, entry.messageId);
       sent++;
       continue;
@@ -208,13 +213,53 @@ export async function drainQueue(runId: string, outbox: Email[], deps: LiveDeps)
   return { sent, paused: false, stoppedBy: "empty" };
 }
 
+export type DisplayStatus =
+  | "queued"
+  | "paused (quota)"
+  | "sent"
+  | "delivered"
+  | "bounced"
+  | "delayed"
+  | "failed"
+  | "not sent (test address)"
+  | "not sent (guest already replied)"
+  | "not sent (a later reply was already approved)";
+
 export interface DeliveryInfo {
   state: LedgerEntry["state"];
+  /** What the host sees on the chip. */
+  status: DisplayStatus;
   note: string | null;
+  /** Address it went to, as written in the sheet. */
+  to: string;
   sentAt?: number | null;
+  /** Time of the latest delivery event (ISO), if any. */
+  statusAt?: string;
+  resendId?: string | null;
+  messageId: string;
+  inReplyTo?: string;
+  references?: string[];
+  bounceReason?: string;
   /** Approved follow-ups are sent threaded, with the host's edits. */
   subject?: string;
   body?: string;
+}
+
+function displayStatus(e: LedgerEntry, paused: boolean): DisplayStatus {
+  switch (e.state) {
+    case "queued":
+      return paused ? "paused (quota)" : "queued";
+    case "sent":
+      return e.deliveryStatus ?? "sent";
+    case "test_address":
+      return "not sent (test address)";
+    case "skipped_replied":
+      return "not sent (guest already replied)";
+    case "superseded":
+      return "not sent (a later reply was already approved)";
+    case "failed":
+      return "failed";
+  }
 }
 
 export interface LiveStatus {
@@ -223,7 +268,13 @@ export interface LiveStatus {
   confirmedAt: number | null;
   /** Guests whose address is real (will use quota). */
   sendableGuests: number;
-  quota: { date: string; used: number; limit: number; left: number; paused: boolean };
+  /** Who the invitations go to, addresses as written; test addresses are never sent. */
+  recipients: { guest_id: string; name: string; email: string; test: boolean }[];
+  quota: { date: string; used: number; sent: number; received: number; limit: number; left: number; paused: boolean };
+  /** Sent X · Delivered Y · Bounced Z (counts of real emails). */
+  counts: { sent: number; delivered: number; bounced: number };
+  /** Guests with a bounced email (fix their address). */
+  bounced: string[];
   queued: number;
   failed: { key: string; to: string; subject: string; error: string | null }[];
   /** Ledger state per engine email id, for the outbox view. */
@@ -248,9 +299,10 @@ export async function liveStatus(
   closed = false,
 ): Promise<LiveStatus> {
   const date = utcDate(deps.now());
-  const [ledger, used, paused, actions, inbound, unmatched] = await Promise.all([
+  const [ledger, used, breakdown, pausedFlag, actions, inbound, unmatched] = await Promise.all([
     deps.store.getLedger(runId),
     deps.store.quotaUsed(date),
+    deps.store.quotaBreakdown(date),
     deps.store.isPaused(date),
     deps.store.listActions(runId),
     deps.store.listInbound(runId),
@@ -259,22 +311,39 @@ export async function liveStatus(
   const finalQueued = Object.values(ledger).some((e) => e.kind === "final");
   const blocking = blockingActions(actions).length;
   const entries = Object.values(ledger);
+  const paused = pausedFlag || used >= DAILY_LIMIT;
   const delivery: LiveStatus["delivery"] = {};
   for (const e of entries) {
     delivery[e.engineId] = {
       state: e.state,
+      status: displayStatus(e, paused),
       note: e.lastError,
+      to: e.to,
+      messageId: e.messageId,
+      resendId: e.resendId,
       ...(e.sentAt ? { sentAt: e.sentAt } : {}),
+      ...(e.deliveryAt ? { statusAt: e.deliveryAt } : {}),
+      ...(e.bounceReason ? { bounceReason: e.bounceReason } : {}),
+      ...(e.inReplyTo ? { inReplyTo: e.inReplyTo } : {}),
+      ...(e.references?.length ? { references: e.references } : {}),
       ...(e.subjectOverride ? { subject: e.subjectOverride } : {}),
       ...(e.bodyOverride ? { body: e.bodyOverride } : {}),
     };
   }
+  const sentEntries = entries.filter((e) => e.state === "sent");
   return {
     mode: "live",
     confirmed: confirmedAt !== null,
     confirmedAt,
     sendableGuests: roster.guests.filter((g) => !isTestAddress(g.email)).length,
-    quota: { date, used, limit: DAILY_LIMIT, left: Math.max(0, DAILY_LIMIT - used), paused: paused || used >= DAILY_LIMIT },
+    recipients: roster.guests.map((g) => ({ guest_id: g.guest_id, name: g.name, email: g.email_as_written ?? g.email, test: isTestAddress(g.email) })),
+    quota: { date, used, ...breakdown, limit: DAILY_LIMIT, left: Math.max(0, DAILY_LIMIT - used), paused },
+    counts: {
+      sent: sentEntries.length,
+      delivered: sentEntries.filter((e) => e.deliveryStatus === "delivered").length,
+      bounced: sentEntries.filter((e) => e.deliveryStatus === "bounced").length,
+    },
+    bounced: [...new Set(sentEntries.filter((e) => e.deliveryStatus === "bounced" && e.guestId && e.kind !== "escalation").map((e) => e.guestId as string))],
     queued: entries.filter((e) => e.state === "queued").length,
     failed: entries.filter((e) => e.state === "failed").map((e) => ({ key: e.key, to: e.to, subject: e.subject, error: e.lastError })),
     delivery,

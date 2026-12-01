@@ -194,7 +194,7 @@ describe("reminder rule in live mode", () => {
     expect(reminders).toEqual(["aarav@gmail.com", "kabir@gmail.com"]);
     const s = await state(runId);
     const diyaReminder = s.outbox.find((e) => e.kind === "reminder" && e.guest_id === "G002")!;
-    expect(s.live.delivery[diyaReminder.id]).toEqual({ state: "skipped_replied", note: "not sent (guest already replied)" });
+    expect(s.live.delivery[diyaReminder.id]).toMatchObject({ state: "skipped_replied", note: "not sent (guest already replied)", status: "not sent (guest already replied)", resendId: null });
   });
 
   it("a reply the host types in (e.g. a phone RSVP) is host-approved: it commits directly with no action", async () => {
