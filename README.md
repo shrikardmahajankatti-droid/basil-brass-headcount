@@ -246,6 +246,26 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
 35. **Host-entered replies skip approval.** A reply typed into the page's reply form (or `POST .../replies`) in live
     mode, e.g. an RSVP by phone, is the host's own decision and commits directly, as in demo mode. Only emailed
     replies wait for approval. Replies arriving after the window are drafted as late, with no email and no change.
+36. **Approval** (`POST /api/events/{runId}/actions/{actionId}`, `{op:"approve", body?, status?, plus_ones?}` or
+    `{op:"reject"}`). Approving commits the reply into the engine's reply log at the live minute it **arrived**, so
+    seat order follows reply time. If that makes the engine send a follow-up (the clarification), it is queued under
+    the engine's own ledger key, so the tick never sends it a second time, and sent in the guest's thread:
+    `Re: <latest reply's subject>` (any `Re:`/`Fwd:` prefixes collapsed, `[EV-xx]` tag kept or added),
+    `In-Reply-To` = the guest's latest reply, `References` = every Message-ID in `thread:{runId}:{guestId}` oldest
+    first, and a new Message-ID appended to that thread.
+37. **Edit, then approve.** The host can replace the draft body and set the status (ATTENDING/YES, DECLINED,
+    STOPPED, CLARIFYING/UNRESOLVED) or plus-ones; the subject is locked (a `subject` field is a 400). The follow-up is
+    re-derived from the edited reply, so editing a maybe to ATTENDING sends nothing.
+38. **Reject** discards the action. Nothing is sent or committed, and the stored reply still counts as "replied"
+    for reminders.
+39. **Idempotent.** Approve/reject run under the same Redis lock as the tick and check the action's state inside it;
+    a repeat approve returns 200 and sends nothing.
+40. **Close with pending replies** (`PENDING_AT_CLOSE`, default `hold`). `hold`: while on-time replies await
+    approval at close, all close emails (waitlisted, ESCALATION, Final headcount) are held, because approvals can change
+    seating and who counts as silent, and the page shows "N replies need approval before the final headcount is
+    sent". The next tick after the last approval/reject sends them. `ignore`: close emails go out on time and a reply
+    approved after the Final headcount was sent is recorded as late (it does not change the report). The Final
+    headcount and escalations are never approved by hand, and nothing is ever sent to the caterer.
 
 ## Architecture
 

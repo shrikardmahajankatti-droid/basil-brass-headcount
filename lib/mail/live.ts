@@ -6,7 +6,7 @@
 import { Redis } from "@upstash/redis";
 import { HttpError } from "@/lib/http";
 import type { Email, Roster } from "@/lib/types";
-import { RedisLiveStore, type LedgerEntry, type LiveStore } from "@/lib/mail/live-store";
+import { RedisLiveStore, type Action, type InboundReply, type LedgerEntry, type LiveStore } from "@/lib/mail/live-store";
 import { isTestAddress, newMessageId, ResendTransport, type MailTransport } from "@/lib/mail/transport";
 
 /** Resend free plan: 100 emails/day, sent and received both count; resets at midnight UTC. */
@@ -16,6 +16,12 @@ const BACKOFF_MS = [30_000, 60_000];
 /** Resend allows 10 requests/second per team; one send every 150 ms stays well under. */
 const SEND_SPACING_MS = 150;
 const MAX_SENDS_PER_TICK = 40;
+
+/** PENDING_AT_CLOSE=hold (default) holds the close emails while replies await approval; ignore sends them on time. */
+export function pendingAtClose(): "hold" | "ignore" {
+  return process.env.PENDING_AT_CLOSE?.trim().toLowerCase() === "ignore" ? "ignore" : "hold";
+}
+const CLOSE_KINDS = new Set(["waitlisted", "escalation", "final"]);
 
 export function isLiveMode(): boolean {
   return !!process.env.RESEND_API_KEY?.trim();
@@ -84,9 +90,14 @@ export async function syncLedger(
   roster: Roster,
   outbox: Email[],
   deps: LiveDeps,
-  /** Live minute of each guest's first stored inbound reply: later reminders are not sent. */
-  repliedAt: Map<string, number> = new Map(),
+  opts: {
+    /** Live minute of each guest's first stored inbound reply: later reminders are not sent. */
+    repliedAt?: Map<string, number>;
+    /** Hold mode with replies pending at close: waitlist, escalation and final emails are not added yet. */
+    holdClose?: boolean;
+  } = {},
 ): Promise<number> {
+  const repliedAt = opts.repliedAt ?? new Map<string, number>();
   const ledger = await deps.store.getLedger(runId);
   const keys = ledgerKeys(runId, outbox);
   const allowed = new Set([roster.event.host_email, ...roster.guests.map((g) => g.email)].map((a) => a.toLowerCase()));
@@ -95,6 +106,7 @@ export async function syncLedger(
     const e = outbox[i];
     const key = keys[i];
     if (ledger[key]) continue;
+    if (opts.holdClose && CLOSE_KINDS.has(e.kind)) continue;
     const testAddr = isTestAddress(e.to);
     const permitted = allowed.has(e.to.toLowerCase());
     const replied = e.kind === "reminder" && e.guest_id !== null && (repliedAt.get(e.guest_id) ?? Infinity) <= e.minute;
@@ -159,10 +171,12 @@ export async function drainQueue(runId: string, outbox: Email[], deps: LiveDeps)
 
     const res = await deps.transport.send({
       to: entry.to,
-      subject: email.subject,
-      text: email.body,
+      subject: entry.subjectOverride ?? email.subject,
+      text: entry.bodyOverride ?? email.body,
       messageId: entry.messageId,
       idempotencyKey: key,
+      ...(entry.inReplyTo ? { inReplyTo: entry.inReplyTo } : {}),
+      ...(entry.references?.length ? { references: entry.references } : {}),
     });
     if (res.ok) {
       Object.assign(entry, { state: "sent", resendId: res.id, sentAt: deps.now(), lastError: null });
@@ -204,15 +218,33 @@ export interface LiveStatus {
   failed: { key: string; to: string; subject: string; error: string | null }[];
   /** Ledger state per engine email id, for the outbox view. */
   delivery: Record<number, { state: LedgerEntry["state"]; note: string | null }>;
+  pendingAtClose: "hold" | "ignore";
+  /** Replies awaiting approval that are holding the close emails (0 = not holding). */
+  holdingFinal: number;
+  actions: Action[];
+  inbound: InboundReply[];
 }
 
-export async function liveStatus(runId: string, roster: Roster, confirmedAt: number | null, deps: LiveDeps): Promise<LiveStatus> {
+/** Pending, on-time replies (they count toward the headcount once approved). */
+export const blockingActions = (actions: Action[]) => actions.filter((a) => a.state === "pending" && !a.late);
+
+export async function liveStatus(
+  runId: string,
+  roster: Roster,
+  confirmedAt: number | null,
+  deps: LiveDeps,
+  closed = false,
+): Promise<LiveStatus> {
   const date = utcDate(deps.now());
-  const [ledger, used, paused] = await Promise.all([
+  const [ledger, used, paused, actions, inbound] = await Promise.all([
     deps.store.getLedger(runId),
     deps.store.quotaUsed(date),
     deps.store.isPaused(date),
+    deps.store.listActions(runId),
+    deps.store.listInbound(runId),
   ]);
+  const finalQueued = Object.values(ledger).some((e) => e.kind === "final");
+  const blocking = blockingActions(actions).length;
   const entries = Object.values(ledger);
   const delivery: LiveStatus["delivery"] = {};
   for (const e of entries) delivery[e.engineId] = { state: e.state, note: e.lastError };
@@ -225,5 +257,9 @@ export async function liveStatus(runId: string, roster: Roster, confirmedAt: num
     queued: entries.filter((e) => e.state === "queued").length,
     failed: entries.filter((e) => e.state === "failed").map((e) => ({ key: e.key, to: e.to, subject: e.subject, error: e.lastError })),
     delivery,
+    pendingAtClose: pendingAtClose(),
+    holdingFinal: closed && pendingAtClose() === "hold" && !finalQueued ? blocking : 0,
+    actions,
+    inbound,
   };
 }

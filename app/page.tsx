@@ -459,6 +459,12 @@ export default function Home() {
                 </button>
               </section>
             )}
+            {!!state.live?.holdingFinal && (
+              <div role="status" data-testid="hold-banner" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-medium text-amber-900">
+                {state.live.holdingFinal} {state.live.holdingFinal === 1 ? "reply needs" : "replies need"} approval before the final
+                headcount is sent
+              </div>
+            )}
             {state.live?.quota.paused && (
               <div role="alert" data-testid="quota-banner" className="rounded-lg border border-rose-300 bg-rose-600 p-3 text-sm font-medium text-white">
                 Daily email quota reached, {state.live.queued} emails queued, resumes tomorrow

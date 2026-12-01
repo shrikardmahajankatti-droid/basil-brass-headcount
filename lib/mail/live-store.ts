@@ -29,6 +29,11 @@ export interface LedgerEntry {
   lastError: string | null;
   queuedAt: number;
   sentAt: number | null;
+  /** Approved follow-ups only: sent in the guest's thread instead of with the engine's subject/body. */
+  subjectOverride?: string;
+  bodyOverride?: string;
+  inReplyTo?: string;
+  references?: string[];
 }
 
 export interface InboundReply {

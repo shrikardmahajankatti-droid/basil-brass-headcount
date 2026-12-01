@@ -3,10 +3,21 @@ import { z } from "zod";
 import { defaultSpeed, MAX_SPEED, virtualNow } from "@/lib/clock";
 import { resolveGuest, simulate } from "@/lib/engine";
 import { HttpError, readJson } from "@/lib/http";
-import { asStoredReply, propose } from "@/lib/mail/actions";
+import { asStoredReply, propose, replySubject } from "@/lib/mail/actions";
 import { handleInboundWebhook, type MappingRun } from "@/lib/mail/inbound";
-import type { Action, InboundReply } from "@/lib/mail/live-store";
-import { drainQueue, isLiveMode, liveDeps, liveMinute, liveStatus, syncLedger } from "@/lib/mail/live";
+import type { Action, InboundReply, LedgerEntry } from "@/lib/mail/live-store";
+import {
+  blockingActions,
+  drainQueue,
+  isLiveMode,
+  ledgerKeys,
+  liveDeps,
+  liveMinute,
+  liveStatus,
+  pendingAtClose,
+  syncLedger,
+} from "@/lib/mail/live";
+import { newMessageId } from "@/lib/mail/transport";
 import { OutboxWriter } from "@/lib/outbox";
 import { parseReply } from "@/lib/parse";
 import { parseRosterFile, parseRosterJson } from "@/lib/roster";
@@ -221,7 +232,7 @@ export async function getEventState(idOrEventId: string) {
   const now = clockOf(run);
   const sim = simulate(run.roster, await getStore().getReplies(run.runId), now);
   if (!run.live) return stateBody(run, sim, now);
-  return { ...stateBody(run, sim, now), live: await liveStatus(run.runId, run.roster, run.live.confirmedAt, liveDeps()) };
+  return { ...stateBody(run, sim, now), live: await liveStatus(run.runId, run.roster, run.live.confirmedAt, liveDeps(), sim.closed) };
 }
 
 export async function getFinalText(idOrEventId: string): Promise<string> {
@@ -395,7 +406,8 @@ async function tickRun(run: LiveRun) {
   try {
     const repliedAt = await ensureActions(run);
     const sim = simulate(run.roster, await getStore().getReplies(run.runId), clockOf(run));
-    const queued = await syncLedger(run.runId, run.roster, sim.outbox, deps, repliedAt);
+    const holdClose = sim.closed && pendingAtClose() === "hold" && blockingActions(await deps.store.listActions(run.runId)).length > 0;
+    const queued = await syncLedger(run.runId, run.roster, sim.outbox, deps, { repliedAt, holdClose });
     const drained = await drainQueue(run.runId, sim.outbox, deps);
     return { runId: run.runId, queued, ...drained };
   } finally {
@@ -423,6 +435,132 @@ export async function tickAllLive() {
     }
   }
   return { ok: true, live: true, runs: results };
+}
+
+/* ---------------------------------------------------------------- host approval */
+
+const EDITABLE_STATUS = { ATTENDING: "attending", YES: "attending", DECLINED: "declined", STOPPED: "stop", CLARIFYING: "maybe", UNRESOLVED: "maybe" } as const;
+
+const DecideBody = z.union([
+  z
+    .object({
+      op: z.literal("approve"),
+      /** Edited draft body; the subject is locked (threaded "Re: ..."). */
+      body: z.string().trim().min(1).max(5000).optional(),
+      status: z.enum(Object.keys(EDITABLE_STATUS) as [keyof typeof EDITABLE_STATUS, ...(keyof typeof EDITABLE_STATUS)[]]).optional(),
+      plus_ones: z.number().int().min(0).max(20).optional(),
+    })
+    .strict(),
+  z.object({ op: z.literal("reject") }).strict(),
+]);
+
+const waitTick = () => new Promise((r) => setTimeout(r, 100));
+
+/** Runs fn under the run's lock (shared with the tick), waiting up to ~8 s for it. */
+async function withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+  const { store } = liveDeps();
+  for (let i = 0; i < 80; i++) {
+    if (await store.lock(runId, 55)) {
+      try {
+        return await fn();
+      } finally {
+        await store.unlock(runId);
+      }
+    }
+    await waitTick();
+  }
+  throw new HttpError(409, "The event is busy sending; please try again in a moment");
+}
+
+/**
+ * Approve (optionally edited) or reject a pending action. Approval commits the reply at the minute it ARRIVED and
+ * sends the engine's follow-up (if any) in the guest's thread. Idempotent: a repeat approve sends nothing.
+ */
+export async function decideAction(runId: string, actionId: string, req: Request) {
+  const body = DecideBody.parse(await readJson(req));
+  const run = await loadLiveRun(runId);
+  const deps = liveDeps();
+  return withRunLock(run.runId, async () => {
+    const action = (await deps.store.listActions(run.runId)).find((a) => a.actionId === actionId);
+    if (!action) throw new HttpError(404, `No action ${actionId} for this event`);
+    if (action.state !== "pending") {
+      const same = (body.op === "approve" && action.state === "approved") || (body.op === "reject" && action.state === "rejected");
+      if (same) return { ok: true, action, sent: 0, repeated: true };
+      throw new HttpError(409, `This reply was already ${action.state}`);
+    }
+    if (body.op === "reject") {
+      const rejected: Action = { ...action, state: "rejected" };
+      await deps.store.saveAction(run.runId, rejected);
+      return { ok: true, action: rejected, sent: 0 };
+    }
+
+    const parsed = {
+      ...action.parsed,
+      ...(body.status ? { intent: EDITABLE_STATUS[body.status] } : {}),
+      ...(body.plus_ones !== undefined ? { plus_ones: body.plus_ones } : {}),
+    };
+    if (parsed.intent !== "attending") parsed.plus_ones = 0;
+    const ledger = await deps.store.getLedger(run.runId);
+    // Too late to count once the final headcount has gone (ignore mode, or a reply drafted after close).
+    const late = action.late || Object.values(ledger).some((e: LedgerEntry) => e.kind === "final");
+    const now = clockOf(run);
+    const committed = await getStore().getReplies(run.runId);
+    const candidate = asStoredReply(1_000_000, action.guestId, "", action.atMinute, parsed);
+    const before = simulate(run.roster, committed, now);
+    const after = simulate(run.roster, [...committed, ...(late ? [] : [candidate])], now);
+
+    let followUps = 0;
+    if (!late) {
+      // The engine's new follow-up for this guest, if approving the reply makes it send one (a clarification).
+      const keysAfter = ledgerKeys(run.runId, after.outbox);
+      const mine = (outbox: typeof after.outbox) =>
+        outbox.map((e, i) => ({ e, i })).filter(({ e }) => e.guest_id === action.guestId && e.kind === "clarification");
+      const fresh = mine(after.outbox)[mine(before.outbox).length];
+      if (fresh && !ledger[keysAfter[fresh.i]]) {
+        const { e, i: idx } = fresh;
+        const replies = (await deps.store.listInbound(run.runId)).filter((r) => r.guestId === action.guestId);
+        const latest = replies[replies.length - 1];
+        const subject = replySubject(latest?.subject ?? e.subject, run.roster.event.event_id);
+        const entry: LedgerEntry = {
+          key: keysAfter[idx],
+          engineId: e.id,
+          minute: e.minute,
+          kind: e.kind,
+          guestId: action.guestId,
+          to: e.to,
+          subject,
+          messageId: newMessageId(deps.from),
+          state: "queued",
+          resendId: null,
+          attempts: 0,
+          nextAttemptAt: 0,
+          lastError: null,
+          queuedAt: deps.now(),
+          sentAt: null,
+          subjectOverride: subject,
+          bodyOverride: body.body ?? action.draftEmail?.body ?? e.body,
+          ...(latest ? { inReplyTo: latest.message_id } : {}),
+          references: await deps.store.getThread(run.runId, action.guestId),
+        };
+        await deps.store.putLedger(run.runId, entry);
+        await deps.store.indexMessage(entry.messageId, run.runId, action.guestId);
+        await deps.store.enqueue(run.runId, [entry.key]);
+        followUps = 1;
+      }
+    }
+
+    await getStore().appendReply(run.runId, {
+      guest_id: action.guestId,
+      text: (await deps.store.listInbound(run.runId)).find((r) => r.id === action.replyId)?.text ?? "",
+      at_minute: action.atMinute,
+      parsed,
+      ...(late ? { late: true } : {}),
+    });
+    const approved: Action = { ...action, parsed, state: "approved" };
+    await deps.store.saveAction(run.runId, approved);
+    const drained = followUps ? await drainQueue(run.runId, after.outbox, deps) : null;
+    return { ok: true, action: approved, sent: drained?.sent ?? 0, late };
+  });
 }
 
 /** POST /api/webhooks/resend: verify, fetch, map, store. */
