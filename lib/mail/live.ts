@@ -108,6 +108,7 @@ export async function syncLedger(runId: string, roster: Roster, outbox: Email[],
       sentAt: null,
     };
     await deps.store.putLedger(runId, entry);
+    if (e.guest_id && e.kind !== "escalation" && e.kind !== "final") await deps.store.indexMessage(entry.messageId, runId, e.guest_id);
     if (entry.state === "queued") toQueue.push(key);
   }
   await deps.store.enqueue(runId, toQueue);

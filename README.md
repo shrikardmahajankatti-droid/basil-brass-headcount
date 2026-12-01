@@ -219,6 +219,20 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
 27. **Custom `Message-ID`.** Each email gets `<uuid@sending-domain>` in Resend's `headers` field. Resend documents custom
     headers but does not say whether it keeps a caller-supplied `Message-ID` (unverified); the ledger also stores
     Resend's email id.
+28. **Inbound webhook.** `POST /api/webhooks/resend` verifies the Svix signature by hand (HMAC-SHA256 over
+    `svix-id.svix-timestamp.raw-body`, key = base64 part of `whsec_...`, constant-time compare) and rejects timestamps
+    more than 5 minutes off (Resend's docs don't state a tolerance; 5 min is the Svix libraries' default). A bad
+    signature is 401 and nothing is fetched or stored. Bodies over 256 KB are refused.
+29. **The webhook only carries metadata**, so the reply's text and threading headers are fetched from
+    `GET /emails/receiving/{email_id}`. If that call fails the webhook answers 503 and stores nothing, so Resend
+    retries; every other outcome is a quick 200. Reply text is cut at "On ... wrote:" and `>` lines are dropped.
+30. **Matching a reply.** First by `In-Reply-To`, then `References` (newest first), against the Message-IDs of
+    emails we sent to guests (a reply from a different address still maps to that guest). Otherwise by the subject's
+    `[EV-xx]` tag plus the sender address, choosing the most recently confirmed live run that has that guest.
+    Anything else is stored as `unmatched`.
+31. **Dedupe and quota.** A reply is stored once per `message_id`; a redelivered `svix-id` is acknowledged without
+    fetching again. Each stored reply adds 1 to today's quota count because Resend counts received email too.
+    Non-`email.received` events are acknowledged and ignored.
 
 ## Architecture
 

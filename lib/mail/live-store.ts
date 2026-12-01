@@ -2,7 +2,9 @@
  * Live-mode storage: the outbound ledger, the send queue, the daily quota counter and per-run tick locks.
  * Production requires Upstash Redis (live mode fails fast without it); the memory store exists for tests.
  * Keys: sent:{runId} (hash), queue:{runId} (list), quota:{YYYY-MM-DD} (counter), quota-paused:{date},
- *       thread:{runId}:{guestId} (list of Message-IDs), live:runs (set), lock:{runId}.
+ *       thread:{runId}:{guestId} (list of Message-IDs), live:runs (set), lock:{runId},
+ *       replies:{runId|unmatched} (hash of inbound replies), msgid:{Message-ID} (our sent id -> run/guest),
+ *       once:{key} (dedupe markers for svix-id and message_id).
  */
 import { Redis } from "@upstash/redis";
 
@@ -27,6 +29,21 @@ export interface LedgerEntry {
   sentAt: number | null;
 }
 
+export interface InboundReply {
+  id: string;
+  runId: string | null;
+  guestId: string | null;
+  from: string;
+  subject: string;
+  text: string;
+  received_at: string;
+  message_id: string;
+  in_reply_to: string | null;
+  references: string[];
+  unread: boolean;
+  email_id: string;
+}
+
 export interface LiveStore {
   getLedger(runId: string): Promise<Record<string, LedgerEntry>>;
   putLedger(runId: string, entry: LedgerEntry): Promise<void>;
@@ -41,6 +58,13 @@ export interface LiveStore {
   getThread(runId: string, guestId: string): Promise<string[]>;
   addLiveRun(runId: string): Promise<void>;
   liveRuns(): Promise<string[]>;
+  indexMessage(messageId: string, runId: string, guestId: string): Promise<void>;
+  lookupMessage(messageId: string): Promise<{ runId: string; guestId: string } | null>;
+  /** SET NX: true only for the first caller. */
+  claim(key: string): Promise<boolean>;
+  hasClaim(key: string): Promise<boolean>;
+  saveInbound(scope: string, reply: InboundReply): Promise<void>;
+  listInbound(scope: string): Promise<InboundReply[]>;
   /** Returns true if the lock was taken. */
   lock(runId: string, seconds: number): Promise<boolean>;
   unlock(runId: string): Promise<void>;
@@ -97,6 +121,26 @@ export class RedisLiveStore implements LiveStore {
   async liveRuns() {
     return (await this.r.smembers<string[]>("live:runs")) ?? [];
   }
+  async indexMessage(messageId: string, runId: string, guestId: string) {
+    await this.r.set(`msgid:${messageId}`, { runId, guestId }, { ex: TTL });
+  }
+  async lookupMessage(messageId: string) {
+    return (await this.r.get<{ runId: string; guestId: string }>(`msgid:${messageId}`)) ?? null;
+  }
+  async claim(key: string) {
+    return (await this.r.set(`once:${key}`, 1, { nx: true, ex: TTL })) === "OK";
+  }
+  async hasClaim(key: string) {
+    return (await this.r.exists(`once:${key}`)) === 1;
+  }
+  async saveInbound(scope: string, reply: InboundReply) {
+    await this.r.hset(`replies:${scope}`, { [reply.id]: reply });
+    await this.r.expire(`replies:${scope}`, TTL);
+  }
+  async listInbound(scope: string) {
+    const all = ((await this.r.hgetall<Record<string, InboundReply>>(`replies:${scope}`)) ?? {}) as Record<string, InboundReply>;
+    return sortReplies(Object.values(all));
+  }
   async lock(runId: string, seconds: number) {
     return (await this.r.set(`lock:${runId}`, 1, { nx: true, ex: seconds })) === "OK";
   }
@@ -113,6 +157,9 @@ export class MemoryLiveStore implements LiveStore {
   threads = new Map<string, string[]>();
   runs = new Set<string>();
   locks = new Set<string>();
+  messages = new Map<string, { runId: string; guestId: string }>();
+  claims = new Set<string>();
+  inbound = new Map<string, Map<string, InboundReply>>();
 
   async getLedger(runId: string) {
     return structuredClone(this.ledgers.get(runId) ?? {});
@@ -156,6 +203,28 @@ export class MemoryLiveStore implements LiveStore {
   async liveRuns() {
     return [...this.runs];
   }
+  async indexMessage(messageId: string, runId: string, guestId: string) {
+    this.messages.set(messageId, { runId, guestId });
+  }
+  async lookupMessage(messageId: string) {
+    return this.messages.get(messageId) ?? null;
+  }
+  async claim(key: string) {
+    if (this.claims.has(key)) return false;
+    this.claims.add(key);
+    return true;
+  }
+  async hasClaim(key: string) {
+    return this.claims.has(key);
+  }
+  async saveInbound(scope: string, reply: InboundReply) {
+    const m = this.inbound.get(scope) ?? new Map<string, InboundReply>();
+    m.set(reply.id, structuredClone(reply));
+    this.inbound.set(scope, m);
+  }
+  async listInbound(scope: string) {
+    return sortReplies(structuredClone([...(this.inbound.get(scope)?.values() ?? [])]));
+  }
   async lock(runId: string) {
     if (this.locks.has(runId)) return false;
     this.locks.add(runId);
@@ -164,4 +233,9 @@ export class MemoryLiveStore implements LiveStore {
   async unlock(runId: string) {
     this.locks.delete(runId);
   }
+}
+
+/** Oldest first by received time (ties by id). */
+function sortReplies(list: InboundReply[]): InboundReply[] {
+  return list.sort((a, b) => (a.received_at < b.received_at ? -1 : a.received_at > b.received_at ? 1 : a.id < b.id ? -1 : 1));
 }

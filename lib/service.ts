@@ -3,6 +3,7 @@ import { z } from "zod";
 import { defaultSpeed, MAX_SPEED, virtualNow } from "@/lib/clock";
 import { resolveGuest, simulate } from "@/lib/engine";
 import { HttpError, readJson } from "@/lib/http";
+import { handleInboundWebhook, type MappingRun } from "@/lib/mail/inbound";
 import { drainQueue, isLiveMode, liveDeps, liveMinute, liveStatus, syncLedger } from "@/lib/mail/live";
 import { OutboxWriter } from "@/lib/outbox";
 import { parseReply } from "@/lib/parse";
@@ -361,6 +362,29 @@ export async function tickAllLive() {
     }
   }
   return { ok: true, live: true, runs: results };
+}
+
+/** POST /api/webhooks/resend: verify, fetch, map, store. */
+export async function receiveWebhook(req: Request) {
+  const declared = Number(req.headers.get("content-length") ?? 0);
+  if (declared > 256 * 1024) throw new HttpError(413, "Payload too large");
+  const raw = await req.text(); // the raw body is what Svix signed
+  const deps = liveDeps();
+  const runs = async (): Promise<MappingRun[]> => {
+    const out: MappingRun[] = [];
+    for (const id of await deps.store.liveRuns()) {
+      const run = await getStore().getRun(id);
+      if (run?.kind !== "valid" || !run.live) continue;
+      out.push({
+        runId: run.runId,
+        eventId: run.roster.event.event_id,
+        startedAt: run.live.confirmedAt ?? run.createdAt,
+        guests: run.roster.guests.map((g) => ({ guest_id: g.guest_id, email: g.email })),
+      });
+    }
+    return out;
+  };
+  return handleInboundWebhook(raw, req.headers, deps, runs);
 }
 
 /* ---------------------------------------------------------------- one-shot */
