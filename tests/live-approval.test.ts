@@ -408,3 +408,69 @@ describe("close hardening: the host always gets exactly one Final headcount", ()
     }
   });
 });
+
+describe("auto-approve (confident replies)", () => {
+  beforeEach(() => {
+    process.env.AUTO_APPROVE = "confident";
+  });
+  afterEach(() => {
+    process.env.AUTO_APPROVE = "off";
+  });
+
+  it("a clear yes is approved the moment it arrives; nothing waits for the host", async () => {
+    const runId = await liveRun();
+    at(3);
+    await replyFrom("kabir@gmail.com", "Yes, coming with my wife");
+    const [a] = await store.listActions(runId);
+    expect(a).toMatchObject({ state: "approved", autoApproved: true, confident: true });
+    const s = await state(runId);
+    expect(guest(s, "G003")).toMatchObject({ status: "YES", party: 2 });
+    expect(s.live.autoApprove).toBe(true);
+  });
+
+  it("a confident maybe sends the clarification immediately, threaded", async () => {
+    const runId = await liveRun();
+    const invite = inviteTo("diya@gmail.com");
+    at(3);
+    const reply = await replyFrom("diya@gmail.com", "maybe", `Re: [EV-01] RSVP: ${EVENT_NAME}`, invite.messageId);
+    const sent = transport.sent.at(-1)!;
+    expect(sent).toMatchObject({ to: "diya@gmail.com", subject: `Re: [EV-01] RSVP: ${EVENT_NAME}`, inReplyTo: reply.message_id });
+    expect(sent.text).toBe(clarificationBody("Diya Sharma", EVENT_NAME));
+    expect(guest(await state(runId), "G002").status).toBe("CLARIFYING");
+  });
+
+  it("an unclear reply (not confident) still waits for the host", async () => {
+    const runId = await liveRun();
+    at(3);
+    await replyFrom("kabir@gmail.com", "Yes I'd love to, but sadly no, I can't come");
+    const [a] = await store.listActions(runId);
+    expect(a).toMatchObject({ state: "pending", confident: false });
+    expect(a.autoApproved).toBeUndefined();
+  });
+
+  it("the per-event switch turns it off and on; switching on approves confident replies already waiting", async () => {
+    const { POST: settings } = await import("@/app/api/events/[runId]/settings/route");
+    const set = (runId: string, autoApprove: boolean) =>
+      settings(new Request(`${BASE}/x`, { method: "POST", body: JSON.stringify({ autoApprove }), headers: { "content-type": "application/json" } }), ctx(runId));
+    const runId = await liveRun();
+    expect((await set(runId, false)).status).toBe(200);
+    expect((await state(runId)).live.autoApprove).toBe(false);
+    at(3);
+    await replyFrom("kabir@gmail.com", "Sorry, can't make it");
+    expect((await store.listActions(runId))[0].state).toBe("pending");
+    const res = await set(runId, true);
+    expect((await res.json()) as object).toMatchObject({ ok: true, autoApprove: true, approved: 1 });
+    expect((await store.listActions(runId))[0]).toMatchObject({ state: "approved", autoApproved: true });
+    expect(guest(await state(runId), "G003").status).toBe("DECLINED");
+  });
+
+  it("with auto-approve on, a confident reply never holds the final", async () => {
+    const runId = await liveRun();
+    at(40);
+    await replyFrom("aarav@gmail.com", "Yes, coming");
+    at(45);
+    await runTick(runId);
+    expect(transport.sent.filter((m) => m.subject === "[EV-01] Final headcount")).toHaveLength(1);
+    expect((await state(runId)).finalReport).toContain("G001 | ATTENDING | 1");
+  });
+});

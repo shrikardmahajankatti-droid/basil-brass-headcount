@@ -9,6 +9,7 @@ import { ruleChecks, summarise, type EventState } from "@/app/_dashboard/checks"
 import { Dropzone, type UploadedFile } from "@/app/_dashboard/Dropzone";
 import { GuestDrawer } from "@/app/_dashboard/GuestDrawer";
 import { GuestTable } from "@/app/_dashboard/GuestTable";
+import { HowItWorks } from "@/app/_dashboard/HowItWorks";
 import { KpiRow } from "@/app/_dashboard/KpiRow";
 import { ResultTabs, type ResultTab } from "@/app/_dashboard/ResultTabs";
 import { RulesStrip } from "@/app/_dashboard/RulesStrip";
@@ -201,6 +202,26 @@ export default function Home() {
       await refresh(runId);
     } catch {
       setErrors(["Could not reach the server to confirm sending"]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Live: per-event auto-approve switch. */
+  async function setAutoApprove(on: boolean) {
+    if (!runId) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/events/${runId}/settings`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ autoApprove: on }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (data.ok === false) setErrors([data.error ?? `Could not change auto-approve (HTTP ${res.status})`]);
+      await refresh(runId);
+    } catch {
+      setErrors(["Could not reach the server to change auto-approve"]);
     } finally {
       setBusy(false);
     }
@@ -524,6 +545,8 @@ export default function Home() {
               </div>
             )}
           </Card>
+
+          <HowItWorks state={state} busy={busy} onAutoApprove={(on) => void setAutoApprove(on)} />
 
           <Card label="Quick actions">
             <CardTitle>

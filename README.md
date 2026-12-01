@@ -84,6 +84,7 @@ emails:
 | `KV_REST_API_URL` / `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_*`) | **Required in live mode** (Upstash Redis). Without them an upload fails with a clear 503 and nothing is sent. |
 | `PENDING_AT_CLOSE` | `hold` (default) or `ignore`: what happens to replies still awaiting approval at close. |
 | `HOLD_MAX_MINUTES` | Longest a held Final headcount waits for approvals (default 10). |
+| `AUTO_APPROVE` | `off` = every live reply waits for manual approval; default approves replies the rules read with certainty. |
 | `STORE_PREFIX` | `live:` on basil-brass-live, so it can share the graded project's Redis database without touching its keys. Unset (the default) keeps the original key names. |
 
 **Flow**
@@ -467,6 +468,15 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
     cron only runs daily (see "Ticking" above). The missing EV-LIVE1 Final headcount (2026-12-01) was not caused by the
     app: the ledger shows it sent once at 12:07:55Z by a cron tick and Resend recorded *Sent* and *Delivered*; it went
     missing after Google's server accepted it.
+58. **Clear replies approve themselves (live mode).** A reply the rules parser reads with certainty (yes / no / stop /
+    maybe, with party size and dietary) is approved automatically, so its follow-up (e.g. a clarification) goes out at
+    once. Unclear replies still wait for the host in the guest drawer. The switch "Auto-approve clear replies" in the
+    How it works card turns this off per event (`POST /api/events/{runId}/settings` `{"autoApprove":false}`); turning
+    it on approves the clear replies already waiting. `AUTO_APPROVE=off` makes manual approval the default. Demo mode
+    and the graded API are unchanged (they never had approvals).
+59. **How it works card.** The left rail shows the steps from upload to Final headcount (8 in live mode, 6 in demo)
+    and highlights the current one from the real event state: confirm, replies arriving, approval waiting, final held,
+    done. Presentation only.
 
 ## Architecture
 

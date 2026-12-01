@@ -191,3 +191,19 @@ test.describe("brand link", () => {
     await expect(page.getByRole("link", { name: "Basil & Brass Headcount: reload home" })).toBeFocused();
   });
 });
+
+test.describe("how it works (demo)", () => {
+  test("highlights where the event is: upload, then replies, then done", async ({ page }) => {
+    await page.goto("/");
+    const card = page.getByTestId("how-it-works");
+    await expect(card.getByTestId("flow-step")).toHaveCount(6);
+    await expect(card.locator('[data-state="current"]')).toContainText("Upload or load the sample");
+    await expect(page.getByTestId("auto-approve-toggle")).toHaveCount(0);
+    await page.getByTestId("speed").selectOption("0");
+    await page.setInputFiles("#file", path.join(fixtures, "sample.xlsx"));
+    await expect(card.locator('[data-state="current"]')).toContainText("Replies");
+    await page.getByTestId("jump-close").click();
+    await expect(page.getByTestId("flow-done")).toBeVisible();
+    await expect(card.locator('[data-state="done"]')).toHaveCount(6);
+  });
+});

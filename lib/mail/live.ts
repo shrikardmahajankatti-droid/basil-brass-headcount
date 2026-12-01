@@ -302,6 +302,10 @@ export interface LiveStatus {
   holdingFinal: number;
   /** When the held final goes out anyway (epoch ms), or null. */
   holdUntil: number | null;
+  /** HOLD_MAX_MINUTES in force. */
+  holdMaxMinutes: number;
+  /** Confident replies approve themselves (per-event setting; filled in by the service). */
+  autoApprove?: boolean;
   actions: Action[];
   inbound: InboundReply[];
   /** Replies that matched no run (newest 50, all events). */
@@ -374,6 +378,7 @@ export async function liveStatus(
     delivery,
     pendingAtClose: pendingAtClose(),
     holdingFinal: holding,
+    holdMaxMinutes: holdMaxMinutes(),
     holdUntil: holding && confirmedAt !== null ? closeAt(confirmedAt, roster) + holdMaxMinutes() * 60_000 : null,
     actions,
     inbound,

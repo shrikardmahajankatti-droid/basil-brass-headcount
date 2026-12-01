@@ -80,6 +80,10 @@ export interface Action {
   guestId: string;
   parsed: ParsedReply;
   parser: string;
+  /** The rules read this reply with certainty (eligible for auto-approve). */
+  confident?: boolean;
+  /** Approved automatically rather than by the host. */
+  autoApproved?: boolean;
   /** The guest's status if this reply is approved (engine what-if). */
   proposedStatus: string;
   draftEmail: DraftEmail | null;

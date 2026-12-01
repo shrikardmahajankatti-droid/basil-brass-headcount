@@ -22,6 +22,7 @@ import {
 import { newMessageId } from "@/lib/mail/transport";
 import { OutboxWriter } from "@/lib/outbox";
 import { parseReply } from "@/lib/parse";
+import { parseRules } from "@/lib/parse/rules";
 import { parseRosterFile, parseRosterJson } from "@/lib/roster";
 import { getStore, type InvalidRun, type RunRecord, type ValidRun } from "@/lib/store";
 import { formatRosterError, inputErrorBody, subjects } from "@/lib/strings";
@@ -244,7 +245,10 @@ export async function getEventState(idOrEventId: string) {
   const now = clockOf(run);
   const sim = simulate(run.roster, await getStore().getReplies(run.runId), now);
   if (!run.live) return stateBody(run, sim, now);
-  return { ...stateBody(run, sim, now), live: await liveStatus(run.runId, run.roster, run.live.confirmedAt, liveDeps(), sim.closed) };
+  return {
+    ...stateBody(run, sim, now),
+    live: { ...(await liveStatus(run.runId, run.roster, run.live.confirmedAt, liveDeps(), sim.closed)), autoApprove: autoApproveOn(run as LiveRun) },
+  };
 }
 
 export async function getFinalText(idOrEventId: string): Promise<string> {
@@ -361,6 +365,7 @@ async function draftAction(run: LiveRun, reply: InboundReply): Promise<void> {
   const at = arrivalMinute(run, reply.received_at);
   const late = at > W;
   const { parsed, source } = await parseReply(reply.text);
+  const confident = parseRules(reply.text).confident;
   const committed = await getStore().getReplies(run.runId);
   const earlier = (await deps.store.listActions(run.runId)).filter((a) => a.state === "pending" && !a.late);
   const accepted = [...committed, ...earlier.map((a, i) => asStoredReply(100_000 + i, a.guestId, "", a.atMinute, a.parsed))];
@@ -377,6 +382,7 @@ async function draftAction(run: LiveRun, reply: InboundReply): Promise<void> {
     guestId: reply.guestId,
     parsed,
     parser: source,
+    confident,
     ...proposal,
     state: "pending",
     receivedAt: reply.received_at,
@@ -388,6 +394,27 @@ async function draftAction(run: LiveRun, reply: InboundReply): Promise<void> {
 }
 
 const MAX_DRAFTS_PER_TICK = 5;
+
+/** Auto-approve for a run: its own setting, else AUTO_APPROVE ("confident" by default, "off" for manual). */
+export function autoApproveOn(run: LiveRun): boolean {
+  return run.live.autoApprove ?? process.env.AUTO_APPROVE?.trim().toLowerCase() !== "off";
+}
+
+/**
+ * Approves every pending, on-time reply the rules read with certainty (a clear yes / no / stop / maybe), so follow-ups
+ * go out at once. Unclear replies (the ones that needed Gemini) still wait for the host. Caller holds the run lock.
+ */
+async function autoApprovePending(run: LiveRun): Promise<number> {
+  if (!autoApproveOn(run)) return 0;
+  const deps = liveDeps();
+  let n = 0;
+  for (const a of await deps.store.listActions(run.runId)) {
+    if (a.state !== "pending" || a.late || !a.confident) continue;
+    await approveUnderLock(run, a, {}, true);
+    n++;
+  }
+  return n;
+}
 
 /** Drafts actions for stored replies that have none yet; returns each guest's first reply minute. */
 async function ensureActions(run: LiveRun): Promise<Map<string, number>> {
@@ -443,6 +470,7 @@ async function tickRun(run: LiveRun) {
   if (!token) return { runId: run.runId, skipped: "busy" };
   try {
     const repliedAt = await ensureActions(run);
+    await autoApprovePending(run);
     const sim = simulate(run.roster, await getStore().getReplies(run.runId), clockOf(run));
     const blocking = blockingActions(await deps.store.listActions(run.runId));
     // Hold the final while replies await approval, but never past HOLD_MAX_MINUTES or a "Send now".
@@ -558,78 +586,103 @@ export async function decideAction(runId: string, actionId: string, req: Request
       return { ok: true, action: rejected, sent: 0 };
     }
 
-    const parsed = {
-      ...action.parsed,
-      ...(body.status ? { intent: EDITABLE_STATUS[body.status] } : {}),
-      ...(body.plus_ones !== undefined ? { plus_ones: body.plus_ones } : {}),
-    };
-    if (parsed.intent !== "attending") parsed.plus_ones = 0;
-    const ledger = await deps.store.getLedger(run.runId);
-    // Too late to count once the final headcount has gone (ignore mode, or a reply drafted after close).
-    const late = action.late || Object.values(ledger).some((e: LedgerEntry) => e.kind === "final");
-    const now = clockOf(run);
-    const committed = await getStore().getReplies(run.runId);
-    const candidate = asStoredReply(1_000_000, action.guestId, "", action.atMinute, parsed);
-    const before = simulate(run.roster, committed, now);
-    const after = simulate(run.roster, [...committed, ...(late ? [] : [candidate])], now);
+    return approveUnderLock(run, action, body);
+  });
+}
 
-    let followUps = 0;
-    if (!late) {
-      // The engine's new follow-up for this guest, if approving the reply makes it send one (a clarification).
-      const keysAfter = ledgerKeys(run.runId, after.outbox);
-      const mine = (outbox: typeof after.outbox) =>
-        outbox.map((e, i) => ({ e, i })).filter(({ e }) => e.guest_id === action.guestId && e.kind === "clarification");
-      const fresh = mine(after.outbox)[mine(before.outbox).length];
-      if (fresh && !ledger[keysAfter[fresh.i]]) {
-        const { e, i: idx } = fresh;
-        const replies = (await deps.store.listInbound(run.runId)).filter((r) => r.guestId === action.guestId);
-        const latest = replies[replies.length - 1];
-        const subject = replySubject(latest?.subject ?? e.subject, run.roster.event.event_id);
-        // A later reply from this guest is already approved: the clarification would be stale. Record, don't send.
-        const stale = committed.some((r) => r.guest_id === action.guestId && !r.late && r.at_minute > action.atMinute);
-        const entry: LedgerEntry = {
-          key: keysAfter[idx],
-          engineId: e.id,
-          minute: e.minute,
-          kind: e.kind,
-          guestId: action.guestId,
-          to: e.to,
-          subject,
-          messageId: newMessageId(deps.from),
-          state: stale ? "superseded" : "queued",
-          resendId: null,
-          attempts: 0,
-          nextAttemptAt: 0,
-          lastError: stale ? "not sent (a later reply was already approved)" : null,
-          queuedAt: deps.now(),
-          sentAt: null,
-          subjectOverride: subject,
-          bodyOverride: body.body ?? action.draftEmail?.body ?? e.body,
-          ...(latest ? { inReplyTo: latest.message_id } : {}),
-          // The thread holds our Message-IDs; recipients saw Resend's (SES) ids, so use those where known.
-          references: (await deps.store.getThread(run.runId, action.guestId)).map(
-            (id) => Object.values(ledger).find((x: LedgerEntry) => x.messageId === id)?.providerMessageId ?? id,
-          ),
-        };
-        if ((await deps.store.addLedgerIfAbsent(run.runId, entry)) && !stale) {
-          await deps.store.indexMessage(entry.messageId, run.runId, action.guestId);
-          await deps.store.enqueue(run.runId, [entry.key]);
-          followUps = 1;
-        }
+type ApproveEdits = { body?: string; status?: keyof typeof EDITABLE_STATUS; plus_ones?: number };
+
+/**
+ * Approves a pending action (the caller holds the run lock): commits the reply at the minute it arrived and sends the
+ * engine's follow-up, if any, in the guest's thread. Shared by the host's Approve button and auto-approve.
+ */
+async function approveUnderLock(run: LiveRun, action: Action, body: ApproveEdits, auto = false) {
+  const deps = liveDeps();
+  const parsed = {
+    ...action.parsed,
+    ...(body.status ? { intent: EDITABLE_STATUS[body.status] } : {}),
+    ...(body.plus_ones !== undefined ? { plus_ones: body.plus_ones } : {}),
+  };
+  if (parsed.intent !== "attending") parsed.plus_ones = 0;
+  const ledger = await deps.store.getLedger(run.runId);
+  // Too late to count once the final headcount has gone (ignore mode, or a reply drafted after close).
+  const late = action.late || Object.values(ledger).some((e: LedgerEntry) => e.kind === "final");
+  const now = clockOf(run);
+  const committed = await getStore().getReplies(run.runId);
+  const candidate = asStoredReply(1_000_000, action.guestId, "", action.atMinute, parsed);
+  const before = simulate(run.roster, committed, now);
+  const after = simulate(run.roster, [...committed, ...(late ? [] : [candidate])], now);
+
+  let followUps = 0;
+  if (!late) {
+    // The engine's new follow-up for this guest, if approving the reply makes it send one (a clarification).
+    const keysAfter = ledgerKeys(run.runId, after.outbox);
+    const mine = (outbox: typeof after.outbox) =>
+      outbox.map((e, i) => ({ e, i })).filter(({ e }) => e.guest_id === action.guestId && e.kind === "clarification");
+    const fresh = mine(after.outbox)[mine(before.outbox).length];
+    if (fresh && !ledger[keysAfter[fresh.i]]) {
+      const { e, i: idx } = fresh;
+      const replies = (await deps.store.listInbound(run.runId)).filter((r) => r.guestId === action.guestId);
+      const latest = replies[replies.length - 1];
+      const subject = replySubject(latest?.subject ?? e.subject, run.roster.event.event_id);
+      // A later reply from this guest is already approved: the clarification would be stale. Record, don't send.
+      const stale = committed.some((r) => r.guest_id === action.guestId && !r.late && r.at_minute > action.atMinute);
+      const entry: LedgerEntry = {
+        key: keysAfter[idx],
+        engineId: e.id,
+        minute: e.minute,
+        kind: e.kind,
+        guestId: action.guestId,
+        to: e.to,
+        subject,
+        messageId: newMessageId(deps.from),
+        state: stale ? "superseded" : "queued",
+        resendId: null,
+        attempts: 0,
+        nextAttemptAt: 0,
+        lastError: stale ? "not sent (a later reply was already approved)" : null,
+        queuedAt: deps.now(),
+        sentAt: null,
+        subjectOverride: subject,
+        bodyOverride: body.body ?? action.draftEmail?.body ?? e.body,
+        ...(latest ? { inReplyTo: latest.message_id } : {}),
+        // The thread holds our Message-IDs; recipients saw Resend's (SES) ids, so use those where known.
+        references: (await deps.store.getThread(run.runId, action.guestId)).map(
+          (id) => Object.values(ledger).find((x: LedgerEntry) => x.messageId === id)?.providerMessageId ?? id,
+        ),
+      };
+      if ((await deps.store.addLedgerIfAbsent(run.runId, entry)) && !stale) {
+        await deps.store.indexMessage(entry.messageId, run.runId, action.guestId);
+        await deps.store.enqueue(run.runId, [entry.key]);
+        followUps = 1;
       }
     }
+  }
 
-    await getStore().appendReply(run.runId, {
-      guest_id: action.guestId,
-      text: (await deps.store.listInbound(run.runId)).find((r) => r.id === action.replyId)?.text ?? "",
-      at_minute: action.atMinute,
-      parsed,
-      ...(late ? { late: true } : {}),
-    });
-    const approved: Action = { ...action, parsed, state: "approved" };
-    await deps.store.saveAction(run.runId, approved);
-    const drained = followUps ? await drainQueue(run.runId, after.outbox, deps) : null;
-    return { ok: true, action: approved, sent: drained?.sent ?? 0, late };
+  await getStore().appendReply(run.runId, {
+    guest_id: action.guestId,
+    text: (await deps.store.listInbound(run.runId)).find((r) => r.id === action.replyId)?.text ?? "",
+    at_minute: action.atMinute,
+    parsed,
+    ...(late ? { late: true } : {}),
+  });
+  const approved: Action = { ...action, parsed, state: "approved", ...(auto ? { autoApproved: true } : {}) };
+  await deps.store.saveAction(run.runId, approved);
+  const drained = followUps ? await drainQueue(run.runId, after.outbox, deps) : null;
+  return { ok: true, action: approved, sent: drained?.sent ?? 0, late };
+}
+
+const SettingsBody = z.object({ autoApprove: z.boolean() }).strict();
+
+/** Per-event live settings. Turning auto-approve on also approves confident replies already waiting. */
+export async function updateLiveSettings(runId: string, req: Request) {
+  const body = SettingsBody.parse(await readJson(req));
+  const run = await loadLiveRun(runId);
+  return withRunLock(run.runId, async () => {
+    run.live.autoApprove = body.autoApprove;
+    await getStore().saveRun(run);
+    const approved = await autoApprovePending(run);
+    return { ok: true, autoApprove: body.autoApprove, approved };
   });
 }
 
@@ -670,6 +723,7 @@ export async function receiveWebhook(req: Request) {
     if (!token) return; // the tick holds the lock and will draft this reply itself
     try {
       await draftAction(run as LiveRun, reply);
+      await autoApprovePending(run as LiveRun);
     } finally {
       await deps.store.unlock(run.runId, token);
     }

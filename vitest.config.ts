@@ -6,7 +6,7 @@ export default defineConfig({
   test: {
     include: ["tests/**/*.test.ts"],
     environment: "node",
-    env: { PARSER: "rules", GEMINI_API_KEY: "" },
+    env: { PARSER: "rules", GEMINI_API_KEY: "", AUTO_APPROVE: "off" }, // manual-approval suites; auto-approve tests opt in
     testTimeout: 30000,
   },
 });

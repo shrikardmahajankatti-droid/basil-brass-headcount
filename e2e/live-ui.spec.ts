@@ -51,6 +51,8 @@ function liveState() {
       pendingAtClose: "hold",
       holdingFinal: 0,
       holdUntil: null,
+      holdMaxMinutes: 10,
+      autoApprove: true,
       actions: [
         {
           actionId: "act-1",
@@ -292,4 +294,24 @@ test("held final: 'Send final headcount now' posts once and the banner clears", 
   await page.getByTestId("send-final-now").click();
   await expect(page.getByTestId("hold-banner")).toHaveCount(0);
   expect(posts).toBe(1);
+});
+
+test("how it works: the approval step is current while a reply waits, and the auto-approve switch posts the setting", async ({ page }) => {
+  const { state } = await mockLiveRun(page);
+  const bodies: string[] = [];
+  await page.route(`**/api/events/${RUN}/settings`, async (route) => {
+    bodies.push(route.request().postData() ?? "");
+    state.live.autoApprove = false;
+    await route.fulfill({ json: { ok: true, autoApprove: false, approved: 0 } });
+  });
+  const card = page.getByTestId("how-it-works");
+  await expect(card.getByTestId("flow-step")).toHaveCount(8);
+  await expect(card.locator('[data-testid="flow-step"][data-state="current"]')).toContainText("Approval");
+  await expect(card.locator('[data-testid="flow-step"][data-state="done"]')).toHaveCount(4);
+  const toggle = page.getByTestId("auto-approve-toggle");
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  expect(bodies).toEqual(['{"autoApprove":false}']);
+  await expect(card).toContainText("You approve each reply in the guest drawer");
 });
