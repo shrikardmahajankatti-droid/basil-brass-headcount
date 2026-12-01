@@ -79,7 +79,14 @@ export function ledgerKeys(runId: string, outbox: Email[]): string[] {
 }
 
 /** Adds every engine email not yet in the ledger: test addresses are recorded as not sent, the rest are queued. */
-export async function syncLedger(runId: string, roster: Roster, outbox: Email[], deps: LiveDeps): Promise<number> {
+export async function syncLedger(
+  runId: string,
+  roster: Roster,
+  outbox: Email[],
+  deps: LiveDeps,
+  /** Live minute of each guest's first stored inbound reply: later reminders are not sent. */
+  repliedAt: Map<string, number> = new Map(),
+): Promise<number> {
   const ledger = await deps.store.getLedger(runId);
   const keys = ledgerKeys(runId, outbox);
   const allowed = new Set([roster.event.host_email, ...roster.guests.map((g) => g.email)].map((a) => a.toLowerCase()));
@@ -90,6 +97,7 @@ export async function syncLedger(runId: string, roster: Roster, outbox: Email[],
     if (ledger[key]) continue;
     const testAddr = isTestAddress(e.to);
     const permitted = allowed.has(e.to.toLowerCase());
+    const replied = e.kind === "reminder" && e.guest_id !== null && (repliedAt.get(e.guest_id) ?? Infinity) <= e.minute;
     const entry: LedgerEntry = {
       key,
       engineId: e.id,
@@ -99,11 +107,17 @@ export async function syncLedger(runId: string, roster: Roster, outbox: Email[],
       to: e.to,
       subject: e.subject,
       messageId: newMessageId(deps.from),
-      state: !permitted ? "failed" : testAddr ? "test_address" : "queued",
+      state: !permitted ? "failed" : testAddr ? "test_address" : replied ? "skipped_replied" : "queued",
       resendId: null,
       attempts: 0,
       nextAttemptAt: 0,
-      lastError: !permitted ? "Recipient is not a guest or the host" : testAddr ? "not sent (test address)" : null,
+      lastError: !permitted
+        ? "Recipient is not a guest or the host"
+        : testAddr
+          ? "not sent (test address)"
+          : replied
+            ? "not sent (guest already replied)"
+            : null,
       queuedAt: deps.now(),
       sentAt: null,
     };

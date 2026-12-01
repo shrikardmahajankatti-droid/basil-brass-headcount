@@ -233,6 +233,19 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
 31. **Dedupe and quota.** A reply is stored once per `message_id`; a redelivered `svix-id` is acknowledged without
     fetching again. Each stored reply adds 1 to today's quota count because Resend counts received email too.
     Non-`email.received` events are acknowledged and ignored.
+32. **Drafts come from the engine.** Each matched reply is parsed (rules, then Gemini, then the rules fallback) and
+    replayed through the engine as a what-if: approved replies plus earlier still-pending ones plus this reply, at the
+    live minute it arrived. The guest's what-if status is `proposedStatus`, and any email the engine would send that
+    guest becomes the draft, which in practice is only the one clarification for a first maybe/unclear. Because earlier
+    pending replies are included, a second maybe drafts no second clarification. Nothing is sent and the engine's reply
+    log is untouched until the host approves (P4).
+33. **Drafting is retried.** The webhook drafts right after storing a reply; if that fails, the next tick drafts any
+    stored reply without an action. A Redis marker keeps it to one action per reply.
+34. **Reminder rule.** Any stored inbound reply, approved or not, stops later reminders to that guest: the engine
+    still lists them, and the ledger marks them "not sent (guest already replied)".
+35. **Host-entered replies skip approval.** A reply typed into the page's reply form (or `POST .../replies`) in live
+    mode, e.g. an RSVP by phone, is the host's own decision and commits directly, as in demo mode. Only emailed
+    replies wait for approval. Replies arriving after the window are drafted as late, with no email and no change.
 
 ## Architecture
 

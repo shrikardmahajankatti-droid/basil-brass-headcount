@@ -3,7 +3,9 @@ import { z } from "zod";
 import { defaultSpeed, MAX_SPEED, virtualNow } from "@/lib/clock";
 import { resolveGuest, simulate } from "@/lib/engine";
 import { HttpError, readJson } from "@/lib/http";
+import { asStoredReply, propose } from "@/lib/mail/actions";
 import { handleInboundWebhook, type MappingRun } from "@/lib/mail/inbound";
+import type { Action, InboundReply } from "@/lib/mail/live-store";
 import { drainQueue, isLiveMode, liveDeps, liveMinute, liveStatus, syncLedger } from "@/lib/mail/live";
 import { OutboxWriter } from "@/lib/outbox";
 import { parseReply } from "@/lib/parse";
@@ -309,10 +311,68 @@ export async function advanceEvent(runId: string, req: Request) {
 
 /* ---------------------------------------------------------------- live mode */
 
-async function loadLiveRun(runId: string): Promise<ValidRun & { live: { confirmedAt: number | null } }> {
+type LiveRun = ValidRun & { live: { confirmedAt: number | null } };
+
+async function loadLiveRun(runId: string): Promise<LiveRun> {
   const run = await loadValidRun(runId);
   if (!run.live) throw new HttpError(409, "This run is in demo mode; nothing is sent by email");
-  return run as ValidRun & { live: { confirmedAt: number | null } };
+  return run as LiveRun;
+}
+
+/** Live minute at which an inbound reply arrived (uncapped, so after-close replies read as late). */
+function arrivalMinute(run: LiveRun, receivedAt: string): number {
+  const t = Date.parse(receivedAt);
+  if (run.live.confirmedAt === null || !Number.isFinite(t)) return 0;
+  return Math.max(0, Math.floor((t - run.live.confirmedAt) / 60_000));
+}
+
+/** Parses an inbound reply and stores a pending action with the engine's proposal. Once per reply. */
+async function draftAction(run: LiveRun, reply: InboundReply): Promise<void> {
+  const deps = liveDeps();
+  if (!reply.guestId || !(await deps.store.claim(`action:${reply.id}`))) return;
+  const W = run.roster.event.rsvp_window_minutes;
+  const at = arrivalMinute(run, reply.received_at);
+  const late = at > W;
+  const { parsed, source } = await parseReply(reply.text);
+  const committed = await getStore().getReplies(run.runId);
+  const earlier = (await deps.store.listActions(run.runId)).filter((a) => a.state === "pending" && !a.late);
+  const accepted = [...committed, ...earlier.map((a, i) => asStoredReply(100_000 + i, a.guestId, "", a.atMinute, a.parsed))];
+  const proposal = late
+    ? {
+        proposedStatus: simulate(run.roster, accepted, clockOf(run)).guests.find((g) => g.id === reply.guestId)?.status ?? "INVITED",
+        draftEmail: null,
+      }
+    : propose(run.roster, accepted, asStoredReply(200_000, reply.guestId, reply.text, at, parsed), reply.subject);
+  const action: Action = {
+    actionId: randomUUID(),
+    replyId: reply.id,
+    runId: run.runId,
+    guestId: reply.guestId,
+    parsed,
+    parser: source,
+    ...proposal,
+    state: "pending",
+    receivedAt: reply.received_at,
+    atMinute: at,
+    late,
+    createdAt: deps.now(),
+  };
+  await deps.store.saveAction(run.runId, action);
+}
+
+/** Drafts actions for stored replies that have none yet; returns each guest's first reply minute. */
+async function ensureActions(run: LiveRun): Promise<Map<string, number>> {
+  const deps = liveDeps();
+  const inbound = await deps.store.listInbound(run.runId);
+  const drafted = new Set((await deps.store.listActions(run.runId)).map((a) => a.replyId));
+  const repliedAt = new Map<string, number>();
+  for (const r of inbound) {
+    if (!r.guestId) continue;
+    const m = arrivalMinute(run, r.received_at);
+    repliedAt.set(r.guestId, Math.min(repliedAt.get(r.guestId) ?? Infinity, m));
+    if (!drafted.has(r.id)) await draftAction(run, r);
+  }
+  return repliedAt;
 }
 
 /** Host confirmation: t=0 of the live clock. Idempotent; sends the invites straight away. */
@@ -328,13 +388,14 @@ export async function confirmEvent(runId: string) {
 }
 
 /** Lets the engine compute what is due at the live clock, queues anything new, and drains the queue. */
-async function tickRun(run: ValidRun & { live: { confirmedAt: number | null } }) {
+async function tickRun(run: LiveRun) {
   if (run.live.confirmedAt === null) return { runId: run.runId, skipped: "not confirmed" };
   const deps = liveDeps();
   if (!(await deps.store.lock(run.runId, 55))) return { runId: run.runId, skipped: "busy" };
   try {
+    const repliedAt = await ensureActions(run);
     const sim = simulate(run.roster, await getStore().getReplies(run.runId), clockOf(run));
-    const queued = await syncLedger(run.runId, run.roster, sim.outbox, deps);
+    const queued = await syncLedger(run.runId, run.roster, sim.outbox, deps, repliedAt);
     const drained = await drainQueue(run.runId, sim.outbox, deps);
     return { runId: run.runId, queued, ...drained };
   } finally {
@@ -384,7 +445,11 @@ export async function receiveWebhook(req: Request) {
     }
     return out;
   };
-  return handleInboundWebhook(raw, req.headers, deps, runs);
+  const onStored = async (reply: InboundReply) => {
+    const run = reply.runId ? await getStore().getRun(reply.runId) : null;
+    if (run?.kind === "valid" && run.live) await draftAction(run as LiveRun, reply);
+  };
+  return handleInboundWebhook(raw, req.headers, deps, runs, onStored);
 }
 
 /* ---------------------------------------------------------------- one-shot */

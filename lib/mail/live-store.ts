@@ -4,11 +4,13 @@
  * Keys: sent:{runId} (hash), queue:{runId} (list), quota:{YYYY-MM-DD} (counter), quota-paused:{date},
  *       thread:{runId}:{guestId} (list of Message-IDs), live:runs (set), lock:{runId},
  *       replies:{runId|unmatched} (hash of inbound replies), msgid:{Message-ID} (our sent id -> run/guest),
- *       once:{key} (dedupe markers for svix-id and message_id).
+ *       once:{key} (dedupe markers for svix-id and message_id), actions:{runId} (hash of draft actions).
  */
 import { Redis } from "@upstash/redis";
 
-export type LedgerState = "queued" | "sent" | "test_address" | "failed";
+import type { ParsedReply } from "@/lib/types";
+
+export type LedgerState = "queued" | "sent" | "test_address" | "skipped_replied" | "failed";
 
 export interface LedgerEntry {
   /** Idempotency key: runId:type:guestId:n. */
@@ -44,6 +46,32 @@ export interface InboundReply {
   email_id: string;
 }
 
+export interface DraftEmail {
+  kind: "clarification";
+  /** Threaded subject: "Re: [EV-xx] ..." (locked). */
+  subject: string;
+  body: string;
+}
+
+/** A parsed inbound reply waiting for the host. Nothing is sent and no status changes until it is approved. */
+export interface Action {
+  actionId: string;
+  replyId: string;
+  runId: string;
+  guestId: string;
+  parsed: ParsedReply;
+  parser: string;
+  /** The guest's status if this reply is approved (engine what-if). */
+  proposedStatus: string;
+  draftEmail: DraftEmail | null;
+  state: "pending" | "approved" | "rejected";
+  receivedAt: string;
+  /** Live minute the reply arrived (seat order follows this, not approval time). */
+  atMinute: number;
+  late: boolean;
+  createdAt: number;
+}
+
 export interface LiveStore {
   getLedger(runId: string): Promise<Record<string, LedgerEntry>>;
   putLedger(runId: string, entry: LedgerEntry): Promise<void>;
@@ -65,6 +93,8 @@ export interface LiveStore {
   hasClaim(key: string): Promise<boolean>;
   saveInbound(scope: string, reply: InboundReply): Promise<void>;
   listInbound(scope: string): Promise<InboundReply[]>;
+  saveAction(runId: string, action: Action): Promise<void>;
+  listActions(runId: string): Promise<Action[]>;
   /** Returns true if the lock was taken. */
   lock(runId: string, seconds: number): Promise<boolean>;
   unlock(runId: string): Promise<void>;
@@ -141,6 +171,14 @@ export class RedisLiveStore implements LiveStore {
     const all = ((await this.r.hgetall<Record<string, InboundReply>>(`replies:${scope}`)) ?? {}) as Record<string, InboundReply>;
     return sortReplies(Object.values(all));
   }
+  async saveAction(runId: string, a: Action) {
+    await this.r.hset(`actions:${runId}`, { [a.actionId]: a });
+    await this.r.expire(`actions:${runId}`, TTL);
+  }
+  async listActions(runId: string) {
+    const all = ((await this.r.hgetall<Record<string, Action>>(`actions:${runId}`)) ?? {}) as Record<string, Action>;
+    return sortActions(Object.values(all));
+  }
   async lock(runId: string, seconds: number) {
     return (await this.r.set(`lock:${runId}`, 1, { nx: true, ex: seconds })) === "OK";
   }
@@ -160,6 +198,7 @@ export class MemoryLiveStore implements LiveStore {
   messages = new Map<string, { runId: string; guestId: string }>();
   claims = new Set<string>();
   inbound = new Map<string, Map<string, InboundReply>>();
+  actions = new Map<string, Map<string, Action>>();
 
   async getLedger(runId: string) {
     return structuredClone(this.ledgers.get(runId) ?? {});
@@ -225,6 +264,14 @@ export class MemoryLiveStore implements LiveStore {
   async listInbound(scope: string) {
     return sortReplies(structuredClone([...(this.inbound.get(scope)?.values() ?? [])]));
   }
+  async saveAction(runId: string, a: Action) {
+    const m = this.actions.get(runId) ?? new Map<string, Action>();
+    m.set(a.actionId, structuredClone(a));
+    this.actions.set(runId, m);
+  }
+  async listActions(runId: string) {
+    return sortActions(structuredClone([...(this.actions.get(runId)?.values() ?? [])]));
+  }
   async lock(runId: string) {
     if (this.locks.has(runId)) return false;
     this.locks.add(runId);
@@ -238,4 +285,9 @@ export class MemoryLiveStore implements LiveStore {
 /** Oldest first by received time (ties by id). */
 function sortReplies(list: InboundReply[]): InboundReply[] {
   return list.sort((a, b) => (a.received_at < b.received_at ? -1 : a.received_at > b.received_at ? 1 : a.id < b.id ? -1 : 1));
+}
+
+/** In reply order (received time, then creation). */
+function sortActions(list: Action[]): Action[] {
+  return list.sort((a, b) => (a.receivedAt < b.receivedAt ? -1 : a.receivedAt > b.receivedAt ? 1 : a.createdAt - b.createdAt));
 }

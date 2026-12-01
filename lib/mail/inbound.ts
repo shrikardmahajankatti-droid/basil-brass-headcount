@@ -131,6 +131,8 @@ export async function handleInboundWebhook(
   headers: Headers,
   deps: LiveDeps,
   runs: () => Promise<MappingRun[]>,
+  /** Called after a matched reply is stored (drafts its action). Failures are logged; the tick retries. */
+  onStored: (reply: InboundReply) => Promise<void> = async () => {},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const secret = process.env.RESEND_WEBHOOK_SECRET?.trim();
   if (!secret) throw new HttpError(503, "RESEND_WEBHOOK_SECRET is not configured");
@@ -190,5 +192,12 @@ export async function handleInboundWebhook(
   // Resend counts received emails against the same daily quota.
   await deps.store.addQuota(utcDate(deps.now()), 1);
   await deps.store.claim(`svix:${svixId}`);
+  if (hit) {
+    try {
+      await onStored(reply);
+    } catch (err) {
+      console.error("[webhook] drafting failed; the next tick retries:", err instanceof Error ? err.message : String(err));
+    }
+  }
   return { status: 200, body: { ok: true, id: reply.id, matched: !!hit } };
 }

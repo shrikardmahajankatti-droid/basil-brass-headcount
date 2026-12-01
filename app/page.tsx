@@ -29,6 +29,7 @@ const DELIVERY_LABEL: Record<string, string> = {
   queued: "queued",
   sent: "sent",
   test_address: "not sent (test address)",
+  skipped_replied: "not sent (guest already replied)",
   failed: "FAILED",
 };
 
