@@ -54,40 +54,95 @@ const k = {
   event: (eventId: string) => `bb:event:${eventId.toUpperCase()}`,
 };
 
-class RedisStore implements Store {
+/** Redis failed twice (error or timeout). Routes turn this into a JSON 503. */
+export class StorageUnavailableError extends Error {
+  constructor(cause: unknown) {
+    super("Storage temporarily unavailable");
+    this.name = "StorageUnavailableError";
+    this.cause = cause;
+  }
+}
+
+/** The few Redis commands the store uses (the Upstash client satisfies it; tests pass a double). */
+export interface RedisLike {
+  get<T>(key: string): Promise<T | null>;
+  set(key: string, value: unknown, opts?: { ex: number }): Promise<unknown>;
+  incr(key: string): Promise<number>;
+  rpush(key: string, ...values: unknown[]): Promise<number>;
+  lrange<T>(key: string, start: number, stop: number): Promise<T[]>;
+  expire(key: string, seconds: number): Promise<unknown>;
+  eval(script: string, keys: string[], args: string[]): Promise<unknown>;
+}
+
+const DEFAULT_TIMEOUT_MS = 4000;
+
+export class RedisStore implements Store {
   readonly backend = "redis" as const;
-  constructor(private readonly redis: Redis) {}
+  private readonly timeoutMs: number;
+  constructor(
+    private readonly redis: RedisLike,
+    opts: { timeoutMs?: number } = {},
+  ) {
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+
+  /** One Redis call with a timeout; retried once if `retry`, then StorageUnavailableError. */
+  private async call<T>(fn: () => Promise<T>, retry = true): Promise<T> {
+    let last: unknown;
+    for (let attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          fn(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Redis timed out after ${this.timeoutMs} ms`)), this.timeoutMs);
+          }),
+        ]);
+      } catch (err) {
+        last = err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    console.error("[store] Redis unavailable:", last instanceof Error ? last.message : String(last));
+    throw new StorageUnavailableError(last);
+  }
 
   async saveRun(run: RunRecord) {
-    await this.redis.set(k.run(run.runId), run, { ex: TTL_SECONDS });
+    await this.call(() => this.redis.set(k.run(run.runId), run, { ex: TTL_SECONDS }));
     const alias = aliasOf(run);
-    if (alias) await this.redis.set(k.event(alias), run.runId, { ex: TTL_SECONDS });
+    if (alias) await this.call(() => this.redis.set(k.event(alias), run.runId, { ex: TTL_SECONDS }));
   }
   async getRun(runId: string) {
     const [run, offset] = await Promise.all([
-      this.redis.get<RunRecord>(k.run(runId)),
-      this.redis.get<number | string>(k.offset(runId)),
+      this.call(() => this.redis.get<RunRecord>(k.run(runId))),
+      this.call(() => this.redis.get<number | string>(k.offset(runId))),
     ]);
     if (!run) return null;
     if (run.kind === "valid") run.manualOffset = Math.max(run.manualOffset, Number(offset ?? 0) || 0);
     return run;
   }
   async raiseOffset(runId: string, minute: number) {
-    const v = await this.redis.eval(RAISE_SCRIPT, [k.offset(runId)], [String(minute), String(TTL_SECONDS)]);
+    // Idempotent (raises to a maximum), so safe to retry.
+    const v = await this.call(() => this.redis.eval(RAISE_SCRIPT, [k.offset(runId)], [String(minute), String(TTL_SECONDS)]));
     return Number(v);
   }
   async appendReply(runId: string, reply: Omit<StoredReply, "seq">) {
-    const seq = await this.redis.incr(k.seq(runId));
+    const seq = await this.call(() => this.redis.incr(k.seq(runId))); // a retried INCR only leaves a gap in seq
     const stored: StoredReply = { ...reply, seq };
-    await this.redis.rpush(k.replies(runId), stored);
-    await Promise.all([this.redis.expire(k.seq(runId), TTL_SECONDS), this.redis.expire(k.replies(runId), TTL_SECONDS)]);
+    // Not retried: if a timed-out RPUSH actually landed, a retry would store the reply twice.
+    await this.call(() => this.redis.rpush(k.replies(runId), stored), false);
+    await Promise.all([
+      this.call(() => this.redis.expire(k.seq(runId), TTL_SECONDS)),
+      this.call(() => this.redis.expire(k.replies(runId), TTL_SECONDS)),
+    ]);
     return stored;
   }
   async getReplies(runId: string) {
-    return (await this.redis.lrange<StoredReply>(k.replies(runId), 0, -1)) ?? [];
+    return (await this.call(() => this.redis.lrange<StoredReply>(k.replies(runId), 0, -1))) ?? [];
   }
   async latestRunForEvent(eventId: string) {
-    return (await this.redis.get<string>(k.event(eventId))) ?? null;
+    return (await this.call(() => this.redis.get<string>(k.event(eventId)))) ?? null;
   }
 }
 
@@ -130,12 +185,32 @@ class MemoryStore implements Store {
   }
 }
 
-const globalForStore = globalThis as unknown as { __bbStore?: Store };
+const globalForStore = globalThis as unknown as { __bbStore?: Store; __bbMemoryWarned?: boolean };
+
+/**
+ * On Vercel production the in-memory store is a misconfiguration: every serverless instance has its own memory, so
+ * runs vanish between requests. Logs one loud error per instance (requests are not blocked).
+ */
+export function warnIfMemoryInProduction(backend: Store["backend"], vercelEnv: string | undefined) {
+  if (backend !== "memory" || vercelEnv !== "production" || globalForStore.__bbMemoryWarned) return;
+  globalForStore.__bbMemoryWarned = true;
+  console.error(
+    "[store] STORAGE NOT CONFIGURED: production is using the in-memory store, so runs may disappear between requests. " +
+      "Connect Upstash Redis (KV_REST_API_URL / KV_REST_API_TOKEN) and redeploy.",
+  );
+}
 
 export function getStore(): Store {
   if (globalForStore.__bbStore) return globalForStore.__bbStore;
   const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-  globalForStore.__bbStore = url && token ? new RedisStore(new Redis({ url, token })) : new MemoryStore();
+  // The client's own retries are off: RedisStore retries once with its own timeout.
+  globalForStore.__bbStore = url && token ? new RedisStore(new Redis({ url, token, retry: false })) : new MemoryStore();
+  warnIfMemoryInProduction(globalForStore.__bbStore.backend, process.env.VERCEL_ENV);
   return globalForStore.__bbStore;
+}
+
+/** Tests only: swap the store (null resets to the env-derived default). */
+export function setStoreForTests(store: Store | null) {
+  globalForStore.__bbStore = store ?? undefined;
 }

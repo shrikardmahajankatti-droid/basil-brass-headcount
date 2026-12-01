@@ -325,7 +325,7 @@ describe("POST /api/simulate (test 16)", () => {
 describe("health and downloads", () => {
   it("GET /api/health", async () => {
     const res = await health();
-    expect(await body(res)).toEqual({ ok: true });
+    expect(await body(res)).toEqual({ ok: true, storage: "memory" }); // tests run without Redis env vars
   });
 
   it("GET /api/sample returns the valid sample workbook", async () => {

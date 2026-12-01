@@ -73,6 +73,7 @@ async function main() {
   // Health, page, downloads
   const health = await req("/api/health");
   check("GET /api/health -> {ok:true}", health.status === 200 && health.json?.ok === true, health.text.slice(0, 200));
+  check('GET /api/health reports storage:"redis" (shared across serverless instances)', health.json?.storage === "redis", health.text.slice(0, 200));
   const home = await req("/");
   check("GET / opens with no login wall", home.status === 200 && home.text.includes("Basil") && home.text.includes('data-testid="upload"'), `status ${home.status}`);
   for (const p of ["/api/template", "/api/sample"]) {
@@ -154,8 +155,45 @@ async function main() {
   const alias = await req(`/api/events/EV-01`);
   check("GET /api/events/EV-01 alias resolves", alias.status === 200 && alias.json?.eventId === "EV-01");
 
+  await concurrencyChecks();
+
   console.log(`\n${failures === 0 ? "ALL CHECKS PASSED" : `${failures} CHECK(S) FAILED`}`);
   process.exit(failures === 0 ? 0 : 1);
+}
+
+/**
+ * Runs must survive across serverless instances: 8 runs created in parallel, each read 4x in parallel, replied to,
+ * closed, and its final.txt read. With the in-memory store most of these hit a different instance and 404.
+ */
+async function concurrencyChecks() {
+  const N = 8;
+  const READS = 4;
+  const fmt = (rs: { status: number }[]) => {
+    const bad = rs.filter((r) => r.status !== 200 && r.status !== 201).map((r) => r.status);
+    return bad.length ? `non-2xx statuses: ${bad.join(", ")}` : "";
+  };
+
+  const created = await Promise.all(
+    Array.from({ length: N }, () => req("/api/events?speed=0", jsonInit({ guests: SAMPLE_GUESTS, event: SAMPLE_EVENT }))),
+  );
+  const ids = created.map((r) => (typeof r.json?.runId === "string" ? r.json.runId : ""));
+  check(`concurrency: ${N} parallel POST /api/events -> ${created.filter((r) => r.status === 201).length}/${N} returned 201`, created.every((r) => r.status === 201) && ids.every(Boolean), fmt(created));
+
+  const reads = await Promise.all(ids.flatMap((id) => Array.from({ length: READS }, () => req(`/api/events/${id}`))));
+  const okReads = reads.filter((r) => r.status === 200 && r.json?.ok === true).length;
+  check(`concurrency: ${N * READS} parallel GET /api/events/{runId} -> ${okReads}/${N * READS} returned 200`, okReads === N * READS, fmt(reads));
+
+  const replies = await Promise.all(ids.map((id) => req(`/api/events/${id}/replies`, jsonInit({ guest_id: "G001", text: "Yes, I'll be there" }))));
+  const okReplies = replies.filter((r) => r.status === 200 && r.json?.ok === true).length;
+  check(`concurrency: ${N} parallel replies -> ${okReplies}/${N} returned 200`, okReplies === N, fmt(replies));
+
+  const closes = await Promise.all(ids.map((id) => req(`/api/events/${id}/advance`, jsonInit({ to: "close" }))));
+  const okCloses = closes.filter((r) => r.status === 200 && r.json?.status === "closed").length;
+  check(`concurrency: ${N} parallel advance-to-close -> ${okCloses}/${N} closed`, okCloses === N, fmt(closes));
+
+  const finals = await Promise.all(ids.map((id) => req(`/api/events/${id}/final.txt`)));
+  const okFinals = finals.filter((r) => r.status === 200 && r.text.split("\n").includes("G001 | ATTENDING | 1")).length;
+  check(`concurrency: ${N} final.txt -> ${okFinals}/${N} returned 200 with the exact line "G001 | ATTENDING | 1"`, okFinals === N, fmt(finals) || finals.map((r) => r.text.split("\n")[0]).join(" / "));
 }
 
 main().catch((err) => {

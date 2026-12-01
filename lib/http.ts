@@ -1,5 +1,6 @@
 import { ZodError } from "zod";
 import { GuestNotFoundError } from "@/lib/engine";
+import { StorageUnavailableError } from "@/lib/store";
 
 export class HttpError extends Error {
   constructor(
@@ -26,6 +27,7 @@ export function handle<A extends unknown[]>(fn: (...args: A) => Promise<Response
       return await fn(...args);
     } catch (err) {
       if (err instanceof HttpError) return json({ ok: false, error: err.message, ...err.extra }, err.status);
+      if (err instanceof StorageUnavailableError) return json({ ok: false, error: "Storage temporarily unavailable" }, 503);
       if (err instanceof GuestNotFoundError) return json({ ok: false, error: err.message }, 404);
       if (err instanceof ZodError) {
         const issues = err.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`);

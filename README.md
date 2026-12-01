@@ -340,6 +340,17 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
     "not sent (a later reply was already approved)"; the webhook answers 503 while live mode is off.
     Not changed: `live:runs` is not pruned (each cron tick replays every live run, cheap at this scale, and keeps late
     replies to closed events mapped instead of "unmatched").
+45. **Production needs Upstash Redis.** Without `KV_REST_API_URL`/`KV_REST_API_TOKEN` the store falls back to an
+    in-memory map, and on Vercel each serverless instance has its own memory, so a run created on one instance is a
+    404 on the next (`/api/simulate` is stateless and unaffected). `GET /api/health` now returns
+    `{ ok: true, storage: "redis" | "memory" }`; on Vercel production with `memory` the server logs one loud error per
+    instance and the page shows "Storage not configured: runs may disappear." Requests are never blocked and no other
+    response body changes. The smoke script asserts `storage:"redis"` and creates 8 runs in parallel, reads each 4
+    times, replies, closes and reads `final.txt`.
+46. **Redis failures.** Each Redis call has a 4 s timeout and is retried once (the Upstash client's own retries are
+    off), then the request answers JSON 503 `{ ok:false, error:"Storage temporarily unavailable" }`, never a 500.
+    One exception: the `RPUSH` that stores a reply is not retried, because a timed-out push may have landed and a
+    retry would store the reply twice. Run keys keep their 14-day TTL.
 
 ## Architecture
 

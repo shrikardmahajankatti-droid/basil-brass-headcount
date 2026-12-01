@@ -94,6 +94,7 @@ export default function Home() {
   const [demoRunning, setDemoRunning] = useState(false);
   const [copied, setCopied] = useState(false);
   const [selectedGuest, setSelectedGuest] = useState<string | null>(null);
+  const [storageWarning, setStorageWarning] = useState(false);
   const demoCancel = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -109,6 +110,15 @@ export default function Home() {
       // network blip: keep the last state, the next poll retries
     }
     return null;
+  }, []);
+
+  // Production on the in-memory store loses runs between serverless instances: warn (requests still work).
+  useEffect(() => {
+    if (process.env.NEXT_PUBLIC_VERCEL_ENV !== "production") return;
+    fetch("/api/health", { cache: "no-store" })
+      .then((r) => r.json() as Promise<{ storage?: string }>)
+      .then((h) => setStorageWarning(h.storage === "memory"))
+      .catch(() => undefined);
   }, []);
 
   // Restore the run from ?run= on load.
@@ -361,6 +371,11 @@ export default function Home() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+        {storageWarning && (
+          <div role="alert" data-testid="storage-banner" className="rounded-lg bg-rose-600 px-3 py-2 text-sm font-medium text-white">
+            Storage not configured: runs may disappear.
+          </div>
+        )}
         {/* Controls */}
         <section className={`${card} p-4`} aria-labelledby="upload-h">
           <h2 id="upload-h" className={`${sectionTitle} mb-3`}>Upload guest list</h2>
