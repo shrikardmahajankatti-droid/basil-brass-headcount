@@ -148,3 +148,58 @@ describe("inbound replies record how they were mapped", () => {
     expect((await store.listInbound("unmatched")).map((r) => r.mappedBy)).toEqual(["unmatched"]);
   });
 });
+
+describe("Resend replaces our Message-ID (seen in production)", () => {
+  it("indexes the real Message-ID from delivery events, even redelivered ones, so a reply's In-Reply-To maps to the guest", async () => {
+    const runId = await liveRun();
+    const sesId = "<010601a2315c5b5b-8ac26287-fef7-45f3-b082-52001472d56d-000000@ap-northeast-1.amazonses.com>";
+    await signed({ type: "email.delivered", data: { email_id: "re-diya", message_id: sesId } }, "msg_same_twice");
+    // A replay keeps the same svix-id: the status update is deduped but indexing is idempotent and still applies.
+    await signed({ type: "email.sent", data: { email_id: "re-kabir", message_id: "<kabir-ses@amazonses.com>" } }, "msg_same_twice");
+    const e: ReceivedEmail = {
+      id: "6b3b6c3e-0000-4000-8000-999999990001",
+      from: "someone.else@gmail.com",
+      subject: "Re: [EV-55] RSVP: Delivery Test",
+      text: "maybe",
+      created_at: new Date(now).toISOString(),
+      message_id: "<reply-ses@mail.gmail.com>",
+      in_reply_to: sesId,
+      references: [sesId],
+    };
+    mailbox.set(e.id, e);
+    await signed({ type: "email.received", data: { email_id: e.id } });
+    expect((await store.listInbound(runId)).map((r) => [r.guestId, r.mappedBy])).toEqual([["G002", "in-reply-to"]]);
+    expect(await store.lookupMessage("<kabir-ses@amazonses.com>")).toEqual({ runId, guestId: "G003" });
+    const s = await state(runId);
+    expect(inviteStatus(s, "G002")).toMatchObject({ providerMessageId: sesId });
+  });
+
+  it("an approved follow-up threads with the real Message-IDs in References", async () => {
+    const { POST: act } = await import("@/app/api/events/[runId]/actions/[actionId]/route");
+    const sent: OutgoingMail[] = [];
+    const t = new FakeTransport();
+    const origSend = t.send.bind(t);
+    t.send = async (m) => (sent.push(m), origSend(m));
+    setLiveDepsForTests({ store, transport: t, from: FROM, now: () => now, sleep: async () => {} });
+    const runId = await liveRun();
+    const sesId = "<diya-ses@amazonses.com>";
+    await signed({ type: "email.delivered", data: { email_id: "re-diya", message_id: sesId } });
+    const e: ReceivedEmail = {
+      id: "6b3b6c3e-0000-4000-8000-999999990002",
+      from: "diya@gmail.com",
+      subject: "Re: [EV-55] RSVP: Delivery Test",
+      text: "maybe",
+      created_at: new Date(now).toISOString(),
+      message_id: "<diya-reply@mail.gmail.com>",
+      in_reply_to: sesId,
+      references: [sesId],
+    };
+    mailbox.set(e.id, e);
+    await signed({ type: "email.received", data: { email_id: e.id } });
+    const [a] = await store.listActions(runId);
+    await act(new Request(`${BASE}/x`, { method: "POST", body: JSON.stringify({ op: "approve" }), headers: { "content-type": "application/json" } }), { params: Promise.resolve({ runId, actionId: a.actionId }) });
+    const followUp = sent.at(-1)!;
+    expect(followUp.inReplyTo).toBe("<diya-reply@mail.gmail.com>");
+    expect(followUp.references).toEqual([sesId, "<diya-reply@mail.gmail.com>"]);
+  });
+});

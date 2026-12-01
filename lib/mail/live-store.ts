@@ -32,6 +32,11 @@ export interface LedgerEntry {
   sentAt: number | null;
   /** Body fixed at queue time, so a retry sends exactly the same payload under the same Idempotency-Key. */
   body?: string;
+  /**
+   * The Message-ID the email actually went out with. Resend (Amazon SES) replaces ours, so replies' In-Reply-To
+   * carries this one; learned from data.message_id on Resend's delivery webhooks.
+   */
+  providerMessageId?: string;
   /** From Resend's delivery webhooks (email.delivered / bounced / delivery_delayed), matched by resendId. */
   deliveryStatus?: "delivered" | "bounced" | "delayed";
   deliveryAt?: string;

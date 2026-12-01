@@ -144,7 +144,29 @@ const RANK = { sent: 0, delayed: 1, delivered: 2, bounced: 2 } as const;
 
 interface DeliveryEvent {
   created_at?: string;
-  data?: { email_id?: unknown; created_at?: unknown; bounce?: { message?: unknown; type?: unknown } };
+  data?: { email_id?: unknown; created_at?: unknown; message_id?: unknown; bounce?: { message?: unknown; type?: unknown } };
+}
+
+/**
+ * Resend sends through Amazon SES, which replaces our Message-ID (observed in production), so guests' replies point
+ * at SES's id. Every delivery event carries the real one in data.message_id: index it for the guest so In-Reply-To /
+ * References map, and remember it for threading. Source: https://resend.com/docs/webhooks/emails/sent
+ */
+async function learnProviderMessageId(event: DeliveryEvent, deps: LiveDeps): Promise<void> {
+  const emailId = str(event.data?.email_id);
+  const messageId = msgIds(event.data?.message_id)[0];
+  if (!emailId || !messageId) return;
+  const hit = await deps.store.lookupResendId(emailId);
+  if (!hit) return;
+  const entry = (await deps.store.getLedger(hit.runId))[hit.key];
+  if (!entry) return;
+  if (entry.guestId && entry.kind !== "escalation" && entry.kind !== "final") {
+    await deps.store.indexMessage(messageId, hit.runId, entry.guestId);
+  }
+  if (entry.providerMessageId !== messageId) {
+    entry.providerMessageId = messageId;
+    await deps.store.putLedger(hit.runId, entry);
+  }
 }
 
 async function applyDeliveryEvent(type: string, event: DeliveryEvent, deps: LiveDeps): Promise<Record<string, unknown>> {
@@ -198,6 +220,8 @@ export async function handleInboundWebhook(
   }
   const svixId = headers.get("svix-id") ?? "";
   if (typeof event.type === "string" && event.type in DELIVERY_STATUS) {
+    // Idempotent, so it runs even for a redelivered/replayed event (which keeps its svix-id).
+    await learnProviderMessageId(event as DeliveryEvent, deps);
     if (await deps.store.hasClaim(`svix:${svixId}`)) return { status: 200, body: { ok: true, duplicate: "svix-id" } };
     const result = await applyDeliveryEvent(event.type, event as DeliveryEvent, deps);
     await deps.store.claim(`svix:${svixId}`);

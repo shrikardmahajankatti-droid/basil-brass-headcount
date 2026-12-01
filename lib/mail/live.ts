@@ -238,6 +238,8 @@ export interface DeliveryInfo {
   statusAt?: string;
   resendId?: string | null;
   messageId: string;
+  /** The Message-ID recipients actually see (Resend replaces ours). */
+  providerMessageId?: string;
   inReplyTo?: string;
   references?: string[];
   bounceReason?: string;
@@ -324,6 +326,7 @@ export async function liveStatus(
       resendId: e.resendId,
       ...(e.sentAt ? { sentAt: e.sentAt } : {}),
       ...(e.deliveryAt ? { statusAt: e.deliveryAt } : {}),
+      ...(e.providerMessageId ? { providerMessageId: e.providerMessageId } : {}),
       ...(e.bounceReason ? { bounceReason: e.bounceReason } : {}),
       ...(e.inReplyTo ? { inReplyTo: e.inReplyTo } : {}),
       ...(e.references?.length ? { references: e.references } : {}),

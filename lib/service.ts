@@ -579,7 +579,10 @@ export async function decideAction(runId: string, actionId: string, req: Request
           subjectOverride: subject,
           bodyOverride: body.body ?? action.draftEmail?.body ?? e.body,
           ...(latest ? { inReplyTo: latest.message_id } : {}),
-          references: await deps.store.getThread(run.runId, action.guestId),
+          // The thread holds our Message-IDs; recipients saw Resend's (SES) ids, so use those where known.
+          references: (await deps.store.getThread(run.runId, action.guestId)).map(
+            (id) => Object.values(ledger).find((x: LedgerEntry) => x.messageId === id)?.providerMessageId ?? id,
+          ),
         };
         if ((await deps.store.addLedgerIfAbsent(run.runId, entry)) && !stale) {
           await deps.store.indexMessage(entry.messageId, run.runId, action.guestId);

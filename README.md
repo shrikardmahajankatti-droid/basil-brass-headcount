@@ -307,9 +307,12 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
     sends what the engine says is due, is idempotent, and takes a 55 s Redis lock, so it is safe to expose.
 26. **Input-error emails are not sent live.** An invalid upload never reaches the confirm step, so its error email to
     the host stays in the in-app outbox and the errors are shown on the page.
-27. **Custom `Message-ID`.** Each email gets `<uuid@sending-domain>` in Resend's `headers` field. Resend documents custom
-    headers but does not say whether it keeps a caller-supplied `Message-ID` (unverified); the ledger also stores
-    Resend's email id.
+27. **Custom `Message-ID`, and what Resend actually sends.** Each email is queued with our own `<uuid@sending-domain>`
+    in Resend's `headers`, but in production Resend (Amazon SES) replaces it with its own
+    `<…@<region>.amazonses.com>`. So every delivery event's `data.message_id` (the real id) is indexed for that guest,
+    even on a replayed event, and approved follow-ups put the real ids in `References`. Replies therefore still map by
+    `In-Reply-To`, which matters because Gmail replies to a `+tag` address from the base address, so the
+    `[EV-xx]` + sender fallback cannot tell plus-address guests apart.
 28. **Inbound webhook.** `POST /api/webhooks/resend` verifies the Svix signature by hand (HMAC-SHA256 over
     `svix-id.svix-timestamp.raw-body`, key = base64 part of `whsec_...`, constant-time compare) and rejects timestamps
     more than 5 minutes off (Resend's docs don't state a tolerance; 5 min is the Svix libraries' default). A bad

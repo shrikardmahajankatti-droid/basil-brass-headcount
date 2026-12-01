@@ -140,7 +140,8 @@ function threadFor(state: EventState, guestId: string): ThreadItem[] {
         ...(live && d
           ? {
               debug: {
-                "Message-ID": d.messageId,
+                "Message-ID": d.providerMessageId ?? d.messageId,
+                ...(d.providerMessageId ? { "Our Message-ID": d.messageId } : {}),
                 "In-Reply-To": d.inReplyTo ?? "—",
                 References: d.references?.join(" ") || "—",
                 "Resend id": d.resendId ?? "—",
