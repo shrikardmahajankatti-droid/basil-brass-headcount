@@ -25,10 +25,23 @@ const SPEEDS = [
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function formatOutbox(outbox: Email[]): string {
+const DELIVERY_LABEL: Record<string, string> = {
+  queued: "queued",
+  sent: "sent",
+  test_address: "not sent (test address)",
+  failed: "FAILED",
+};
+
+/** In live mode each email's header also shows its delivery state; demo output is unchanged. */
+function formatOutbox(outbox: Email[], delivery?: NonNullable<EventState["live"]>["delivery"]): string {
   if (outbox.length === 0) return "(no emails yet)";
+  const status = (e: Email) => {
+    if (!delivery) return "";
+    const d = delivery[e.id];
+    return `  · ${d ? DELIVERY_LABEL[d.state] : "not sent yet"}`;
+  };
   return outbox
-    .map((e) => [`#${e.id}  minute ${e.minute}  [${e.kind}]`, `To: ${e.to}`, `Subject: ${e.subject}`, "", e.body].join("\n"))
+    .map((e) => [`#${e.id}  minute ${e.minute}  [${e.kind}]${status(e)}`, `To: ${e.to}`, `Subject: ${e.subject}`, "", e.body].join("\n"))
     .join("\n\n" + "─".repeat(60) + "\n\n");
 }
 
@@ -109,6 +122,19 @@ export default function Home() {
     return () => clearInterval(t);
   }, [runId, state?.status, refresh]);
 
+  // Live mode: the open page ticks its run every 30 s (sends whatever the engine says is due) until nothing is queued.
+  const liveTicking = !!state?.live?.confirmed && (state.status === "open" || state.live.queued > 0);
+  useEffect(() => {
+    if (!runId || !liveTicking) return;
+    const go = () =>
+      void fetch(`/api/events/${runId}/tick`, { method: "POST" })
+        .then(() => refresh(runId))
+        .catch(() => undefined);
+    go();
+    const t = setInterval(go, 30_000);
+    return () => clearInterval(t);
+  }, [runId, liveTicking, refresh]);
+
   useEffect(() => {
     if (state?.guests.length && !state.guests.some((g) => g.id === replyGuest)) setReplyGuest(state.guests[0].id);
   }, [state?.guests, replyGuest]);
@@ -157,6 +183,19 @@ export default function Home() {
       body: JSON.stringify(payload),
     });
     await refresh(runId);
+  }
+
+  async function confirmSend() {
+    if (!runId) return;
+    setBusy(true);
+    try {
+      await fetch(`/api/events/${runId}/confirm`, { method: "POST" });
+      await refresh(runId);
+    } catch {
+      setErrors(["Could not reach the server to confirm sending"]);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function sendReply(id: string, guestId: string, text: string): Promise<ReplyResult> {
@@ -372,7 +411,7 @@ export default function Home() {
                     <button
                       type="button"
                       data-testid="advance-5"
-                      disabled={state.status !== "open"}
+                      disabled={state.status !== "open" || !!state.live}
                       onClick={() => void advance({ minutes: 5 })}
                       className="rounded-md border border-stone-300 px-3 py-1.5 text-sm hover:bg-stone-50 disabled:opacity-40"
                     >
@@ -381,7 +420,7 @@ export default function Home() {
                     <button
                       type="button"
                       data-testid="jump-close"
-                      disabled={state.status !== "open"}
+                      disabled={state.status !== "open" || !!state.live}
                       onClick={() => {
                         demoCancel.current = true;
                         void advance({ to: "close" });
@@ -396,6 +435,45 @@ export default function Home() {
                   <div className="h-full rounded-full bg-[#3f6e4a] transition-all" style={{ width: `${W ? (state.virtualNow / W) * 100 : 0}%` }} />
                 </div>
               </section>
+            )}
+
+            {/* Live mode: confirm step and delivery banners (absent in demo mode) */}
+            {valid && state.live && !state.live.confirmed && (
+              <section data-testid="confirm-panel" className="rounded-xl border border-amber-300 bg-amber-50 p-4 shadow-sm">
+                <p className="font-medium text-stone-900">Send invitations to {state.guests.length} guests?</p>
+                <p className="mt-1 text-sm text-stone-600">
+                  Uses {state.live.sendableGuests} of {state.live.quota.left} emails left today
+                  {state.guests.length > state.live.sendableGuests &&
+                    ` (${state.guests.length - state.live.sendableGuests} reserved test addresses are not sent)`}
+                  . Nothing is emailed until you confirm; the RSVP clock starts then.
+                </p>
+                <button
+                  type="button"
+                  data-testid="confirm-send"
+                  disabled={busy}
+                  onClick={() => void confirmSend()}
+                  className="mt-3 rounded-md bg-[#3f6e4a] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#335a3c] disabled:opacity-50"
+                >
+                  Send invitations
+                </button>
+              </section>
+            )}
+            {state.live?.quota.paused && (
+              <div role="alert" data-testid="quota-banner" className="rounded-lg border border-rose-300 bg-rose-600 p-3 text-sm font-medium text-white">
+                Daily email quota reached, {state.live.queued} emails queued, resumes tomorrow
+              </div>
+            )}
+            {state.live && state.live.failed.length > 0 && (
+              <div role="alert" data-testid="failed-banner" className="rounded-lg border border-rose-300 bg-rose-50 p-3 text-sm text-rose-900">
+                <p className="font-medium">{state.live.failed.length} email(s) failed after 3 attempts:</p>
+                <ul className="mt-1 list-disc pl-5">
+                  {state.live.failed.map((f) => (
+                    <li key={f.key}>
+                      {f.subject} to {f.to}: {f.error}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
 
             {/* Summary cards */}
@@ -551,7 +629,7 @@ export default function Home() {
                     data-testid="outbox"
                     className="max-h-[70vh] overflow-auto whitespace-pre-wrap rounded-lg bg-stone-50 p-3 font-mono text-xs leading-relaxed text-stone-800"
                   >
-                    {formatOutbox(state.outbox)}
+                    {formatOutbox(state.outbox, state.live?.delivery)}
                   </pre>
                 </section>
               </div>

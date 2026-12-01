@@ -2,6 +2,7 @@
  * Presentation-only view model for the dashboard: summary numbers and a live rule scoreboard, computed from the
  * event state the page already fetches (GET /api/events/:id). Reads state, never changes it.
  */
+import type { LiveStatus } from "@/lib/mail/live";
 import type { Email, GuestView, ReplyLogEntry } from "@/lib/types";
 
 export interface EventState {
@@ -18,6 +19,8 @@ export interface EventState {
   finalReport: string | null;
   replies?: ReplyLogEntry[];
   errors?: string[];
+  /** Live email mode only (RESEND_API_KEY set). */
+  live?: LiveStatus;
 }
 
 export type CheckResult = "pass" | "fail" | "pending";

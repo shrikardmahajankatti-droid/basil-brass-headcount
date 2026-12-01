@@ -3,6 +3,7 @@ import { z } from "zod";
 import { defaultSpeed, MAX_SPEED, virtualNow } from "@/lib/clock";
 import { resolveGuest, simulate } from "@/lib/engine";
 import { HttpError, readJson } from "@/lib/http";
+import { drainQueue, isLiveMode, liveDeps, liveMinute, liveStatus, syncLedger } from "@/lib/mail/live";
 import { OutboxWriter } from "@/lib/outbox";
 import { parseReply } from "@/lib/parse";
 import { parseRosterFile, parseRosterJson } from "@/lib/roster";
@@ -101,7 +102,9 @@ function parseSpeed(url: URL): number {
 }
 
 export async function createEvent(req: Request): Promise<{ status: number; body: unknown }> {
-  const speed = parseSpeed(new URL(req.url));
+  const live = isLiveMode();
+  if (live) liveDeps(); // fail fast with a clear 503 before anything is stored or sent
+  const speed = live ? 1 : parseSpeed(new URL(req.url));
   const { result } = await readRosterInput(req);
   const store = getStore();
   const runId = randomUUID();
@@ -115,16 +118,26 @@ export async function createEvent(req: Request): Promise<{ status: number; body:
   }
 
   const run: ValidRun = { kind: "valid", runId, roster: result.roster, createdAt, speed, manualOffset: 0 };
+  if (live) run.live = { confirmedAt: null };
   await store.saveRun(run);
   const now = clockOf(run);
   const sim = simulate(run.roster, [], now);
   return {
     status: 201,
-    body: { ok: true, runId, eventId: run.roster.event.event_id, virtualNow: now, speed, outbox: sim.outbox },
+    body: {
+      ok: true,
+      runId,
+      eventId: run.roster.event.event_id,
+      virtualNow: now,
+      speed,
+      outbox: sim.outbox,
+      ...(run.live ? { live: await liveStatus(runId, run.roster, null, liveDeps()) } : {}),
+    },
   };
 }
 
 function clockOf(run: ValidRun, nowMs: number = Date.now()): number {
+  if (run.live) return liveMinute(run.live.confirmedAt, run.roster.event.rsvp_window_minutes, liveDeps().now());
   return virtualNow({
     createdAt: run.createdAt,
     speed: run.speed,
@@ -204,7 +217,8 @@ export async function getEventState(idOrEventId: string) {
   }
   const now = clockOf(run);
   const sim = simulate(run.roster, await getStore().getReplies(run.runId), now);
-  return stateBody(run, sim, now);
+  if (!run.live) return stateBody(run, sim, now);
+  return { ...stateBody(run, sim, now), live: await liveStatus(run.runId, run.roster, run.live.confirmedAt, liveDeps()) };
 }
 
 export async function getFinalText(idOrEventId: string): Promise<string> {
@@ -277,6 +291,7 @@ const AdvanceBody = z.union([
 export async function advanceEvent(runId: string, req: Request) {
   const body = AdvanceBody.parse(await readJson(req));
   const run = await loadValidRun(runId);
+  if (run.live) throw new HttpError(409, "Live runs follow the real clock; the demo clock controls are disabled");
   const store = getStore();
   const W = run.roster.event.rsvp_window_minutes;
   const replies = await store.getReplies(run.runId);
@@ -289,6 +304,63 @@ export async function advanceEvent(runId: string, req: Request) {
   const now = clockOf(run);
   const after = simulate(run.roster, replies, now);
   return { ...stateBody(run, after, now), outbox_delta: delta(before.outbox, after.outbox) };
+}
+
+/* ---------------------------------------------------------------- live mode */
+
+async function loadLiveRun(runId: string): Promise<ValidRun & { live: { confirmedAt: number | null } }> {
+  const run = await loadValidRun(runId);
+  if (!run.live) throw new HttpError(409, "This run is in demo mode; nothing is sent by email");
+  return run as ValidRun & { live: { confirmedAt: number | null } };
+}
+
+/** Host confirmation: t=0 of the live clock. Idempotent; sends the invites straight away. */
+export async function confirmEvent(runId: string) {
+  const run = await loadLiveRun(runId);
+  if (run.live.confirmedAt === null) {
+    run.live.confirmedAt = liveDeps().now();
+    await getStore().saveRun(run);
+    await liveDeps().store.addLiveRun(run.runId);
+  }
+  await tickRun(run);
+  return getEventState(run.runId);
+}
+
+/** Lets the engine compute what is due at the live clock, queues anything new, and drains the queue. */
+async function tickRun(run: ValidRun & { live: { confirmedAt: number | null } }) {
+  if (run.live.confirmedAt === null) return { runId: run.runId, skipped: "not confirmed" };
+  const deps = liveDeps();
+  if (!(await deps.store.lock(run.runId, 55))) return { runId: run.runId, skipped: "busy" };
+  try {
+    const sim = simulate(run.roster, await getStore().getReplies(run.runId), clockOf(run));
+    const queued = await syncLedger(run.runId, run.roster, sim.outbox, deps);
+    const drained = await drainQueue(run.runId, sim.outbox, deps);
+    return { runId: run.runId, queued, ...drained };
+  } finally {
+    await deps.store.unlock(run.runId);
+  }
+}
+
+/** Page tick: advances one live run. */
+export async function tickEvent(runId: string) {
+  const run = await loadLiveRun(runId);
+  return { ok: true, ...(await tickRun(run)) };
+}
+
+/** Cron tick: advances every confirmed live run. */
+export async function tickAllLive() {
+  if (!isLiveMode()) return { ok: true, live: false, runs: [] };
+  const results = [];
+  for (const id of await liveDeps().store.liveRuns()) {
+    const run = await getStore().getRun(id);
+    if (run?.kind !== "valid" || !run.live) continue;
+    try {
+      results.push(await tickRun(run as ValidRun & { live: { confirmedAt: number | null } }));
+    } catch (err) {
+      results.push({ runId: id, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return { ok: true, live: true, runs: results };
 }
 
 /* ---------------------------------------------------------------- one-shot */

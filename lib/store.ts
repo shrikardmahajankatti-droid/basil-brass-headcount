@@ -8,6 +8,8 @@ export interface ValidRun {
   createdAt: number;
   speed: number;
   manualOffset: number;
+  /** Present only for live-mode runs (RESEND_API_KEY set). confirmedAt = t0, when the host confirmed sending. */
+  live?: { confirmedAt: number | null };
 }
 
 export interface InvalidRun {

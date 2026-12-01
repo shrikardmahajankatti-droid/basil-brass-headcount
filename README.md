@@ -188,6 +188,38 @@ error, timeout, bad JSON or missing key falls back to the rules' best guess. `PA
     a longer window (e.g. [`fixtures/long-window.xlsx`](fixtures/long-window.xlsx), 180 min) runs normally.
 17. **No seat-confirmed emails.** The brief never asks for them, so ATTENDING guests get nothing at close.
 
+### Live email mode (opt-in, RESEND_API_KEY set)
+
+18. **Live mode is opt-in and demo mode is frozen.** With `RESEND_API_KEY` unset nothing changes:
+    `tests/demo-golden.test.ts` compares every API response for the sample and all `test-fixtures/` files with
+    `tests/golden/demo-mode.json`, captured before live mode existed.
+19. **Live mode needs Upstash Redis and `RESEND_FROM`.** Without them an upload returns a 503 JSON error that the page
+    shows, and nothing is stored or sent.
+20. **The engine still decides every email.** A tick replays the engine at the live clock, adds any email it has not
+    seen to the ledger (`sent:{runId}`, keyed `runId:type:guestId:n`), queues it (`queue:{runId}`) and sends it with
+    that key as Resend's `Idempotency-Key`. The ledger key, not the engine's email id, is what makes a send happen once.
+21. **Live clock.** Real minutes (speed 1) counted from the host's confirmation, not the upload. The demo `+5 min` and
+    `Jump to close` controls are disabled for live runs (`advance` returns 409).
+22. **Confirm step.** "Uses N of X" counts only real addresses: reserved test domains (`example.com/.org/.net`,
+    `*.test`, `*.invalid`, `*.example`) are never sent, never counted against the quota, and are shown in the outbox as
+    "not sent (test address)".
+23. **Quota.** The app counts its own sends per UTC day in `quota:{YYYY-MM-DD}` and stops at 100 (Resend's free-plan
+    daily limit, which resets at midnight UTC). A `429 daily_quota_exceeded` / `monthly_quota_exceeded` also pauses
+    the queue for the rest of the UTC day; items stay queued and resume the next day. Other apps sending from the same
+    Resend account also use that quota, so Resend's 429 is the final word.
+24. **Rate limits.** Sends are spaced 150 ms apart (Resend allows 10 requests/s per team) and capped at 40 per tick.
+    A `429 rate_limit_exceeded` or `409 concurrent_idempotent_requests` simply waits for the next tick and is not
+    counted as a failed attempt. Any other error is retried after 30 s and 60 s; the third failure marks the email
+    failed and lists it in a red banner.
+25. **Two ticks.** `POST /api/cron/tick` (Bearer `CRON_SECRET`, all live runs; `GET` also works for Vercel Cron) and
+    `POST /api/events/{runId}/tick` (one run, no secret, called by the open page every 30 s). The per-run tick only
+    sends what the engine says is due, is idempotent, and takes a 55 s Redis lock, so it is safe to expose.
+26. **Input-error emails are not sent live.** An invalid upload never reaches the confirm step, so its error email to
+    the host stays in the in-app outbox and the errors are shown on the page.
+27. **Custom `Message-ID`.** Each email gets `<uuid@sending-domain>` in Resend's `headers` field. Resend documents custom
+    headers but does not say whether it keeps a caller-supplied `Message-ID` (unverified); the ledger also stores
+    Resend's email id.
+
 ## Architecture
 
 ```

@@ -1,0 +1,214 @@
+/**
+ * Live mode (opt-in: only when RESEND_API_KEY is set). The engine still decides every email; this module diffs the
+ * engine's outbox against the sent ledger, queues what is new, and drains the queue through a MailTransport with
+ * a daily quota, throttling and retries.
+ */
+import { Redis } from "@upstash/redis";
+import { HttpError } from "@/lib/http";
+import type { Email, Roster } from "@/lib/types";
+import { RedisLiveStore, type LedgerEntry, type LiveStore } from "@/lib/mail/live-store";
+import { isTestAddress, newMessageId, ResendTransport, type MailTransport } from "@/lib/mail/transport";
+
+/** Resend free plan: 100 emails/day, sent and received both count; resets at midnight UTC. */
+export const DAILY_LIMIT = 100;
+export const MAX_ATTEMPTS = 3;
+const BACKOFF_MS = [30_000, 60_000];
+/** Resend allows 10 requests/second per team; one send every 150 ms stays well under. */
+const SEND_SPACING_MS = 150;
+const MAX_SENDS_PER_TICK = 40;
+
+export function isLiveMode(): boolean {
+  return !!process.env.RESEND_API_KEY?.trim();
+}
+
+export interface LiveDeps {
+  store: LiveStore;
+  transport: MailTransport;
+  from: string;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+}
+
+let testDeps: LiveDeps | null = null;
+/** Tests only: inject a fake store/transport/clock. */
+export function setLiveDepsForTests(deps: LiveDeps | null) {
+  testDeps = deps;
+}
+
+let cached: LiveDeps | null = null;
+/** Live-mode dependencies. Throws a clear 503 if live mode is on but misconfigured. */
+export function liveDeps(): LiveDeps {
+  if (testDeps) return testDeps;
+  if (cached) return cached;
+  const apiKey = process.env.RESEND_API_KEY?.trim() ?? "";
+  const from = process.env.RESEND_FROM?.trim() ?? "";
+  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) {
+    throw new HttpError(503, "Live email mode needs Upstash Redis: RESEND_API_KEY is set but the Redis env vars (KV_REST_API_URL/KV_REST_API_TOKEN or UPSTASH_REDIS_REST_URL/UPSTASH_REDIS_REST_TOKEN) are missing. Nothing was sent.");
+  }
+  if (!from) throw new HttpError(503, "Live email mode needs RESEND_FROM (e.g. events@stackin4u.shop). Nothing was sent.");
+  cached = {
+    store: new RedisLiveStore(new Redis({ url, token })),
+    transport: new ResendTransport({ apiKey, from }),
+    from,
+    now: Date.now,
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
+  return cached;
+}
+
+export const utcDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/** Live clock: real minutes since the host confirmed sending (t=0), capped at the window. 0 before confirmation. */
+export function liveMinute(confirmedAt: number | null, windowMinutes: number, nowMs: number): number {
+  if (confirmedAt === null) return 0;
+  return Math.min(windowMinutes, Math.max(0, Math.floor((nowMs - confirmedAt) / 60_000)));
+}
+
+/** Stable key per engine email: runId:type:guestId:n (n counts that type for that guest, from 1). */
+export function ledgerKeys(runId: string, outbox: Email[]): string[] {
+  const seen = new Map<string, number>();
+  return outbox.map((e) => {
+    const who = e.guest_id && e.kind !== "final" ? e.guest_id : "host";
+    const base = `${e.kind}:${who}`;
+    const n = (seen.get(base) ?? 0) + 1;
+    seen.set(base, n);
+    return `${runId}:${e.kind}:${who}:${n}`;
+  });
+}
+
+/** Adds every engine email not yet in the ledger: test addresses are recorded as not sent, the rest are queued. */
+export async function syncLedger(runId: string, roster: Roster, outbox: Email[], deps: LiveDeps): Promise<number> {
+  const ledger = await deps.store.getLedger(runId);
+  const keys = ledgerKeys(runId, outbox);
+  const allowed = new Set([roster.event.host_email, ...roster.guests.map((g) => g.email)].map((a) => a.toLowerCase()));
+  const toQueue: string[] = [];
+  for (let i = 0; i < outbox.length; i++) {
+    const e = outbox[i];
+    const key = keys[i];
+    if (ledger[key]) continue;
+    const testAddr = isTestAddress(e.to);
+    const permitted = allowed.has(e.to.toLowerCase());
+    const entry: LedgerEntry = {
+      key,
+      engineId: e.id,
+      minute: e.minute,
+      kind: e.kind,
+      guestId: e.guest_id,
+      to: e.to,
+      subject: e.subject,
+      messageId: newMessageId(deps.from),
+      state: !permitted ? "failed" : testAddr ? "test_address" : "queued",
+      resendId: null,
+      attempts: 0,
+      nextAttemptAt: 0,
+      lastError: !permitted ? "Recipient is not a guest or the host" : testAddr ? "not sent (test address)" : null,
+      queuedAt: deps.now(),
+      sentAt: null,
+    };
+    await deps.store.putLedger(runId, entry);
+    if (entry.state === "queued") toQueue.push(key);
+  }
+  await deps.store.enqueue(runId, toQueue);
+  return toQueue.length;
+}
+
+export interface DrainResult {
+  sent: number;
+  paused: boolean;
+  stoppedBy: "empty" | "quota" | "throttled" | "limit" | null;
+}
+
+/** Sends queued emails in order. Never throws for send failures. */
+export async function drainQueue(runId: string, outbox: Email[], deps: LiveDeps): Promise<DrainResult> {
+  const byKey = new Map(ledgerKeys(runId, outbox).map((k, i) => [k, outbox[i]]));
+  const ledger = await deps.store.getLedger(runId);
+  let sent = 0;
+  for (const key of await deps.store.getQueue(runId)) {
+    const entry = ledger[key];
+    const email = byKey.get(key);
+    if (!entry || entry.state !== "queued" || !email) {
+      await deps.store.dequeue(runId, key);
+      continue;
+    }
+    if (entry.nextAttemptAt > deps.now()) continue;
+    const date = utcDate(deps.now());
+    if (await deps.store.isPaused(date)) return { sent, paused: true, stoppedBy: "quota" };
+    if ((await deps.store.quotaUsed(date)) >= DAILY_LIMIT) {
+      await deps.store.pause(date);
+      return { sent, paused: true, stoppedBy: "quota" };
+    }
+    if (sent >= MAX_SENDS_PER_TICK) return { sent, paused: false, stoppedBy: "limit" };
+    if (sent > 0) await deps.sleep(SEND_SPACING_MS);
+
+    const res = await deps.transport.send({
+      to: entry.to,
+      subject: email.subject,
+      text: email.body,
+      messageId: entry.messageId,
+      idempotencyKey: key,
+    });
+    if (res.ok) {
+      Object.assign(entry, { state: "sent", resendId: res.id, sentAt: deps.now(), lastError: null });
+      await deps.store.putLedger(runId, entry);
+      await deps.store.dequeue(runId, key);
+      await deps.store.addQuota(date, 1);
+      if (entry.guestId && entry.kind !== "escalation") await deps.store.appendThread(runId, entry.guestId, entry.messageId);
+      sent++;
+      continue;
+    }
+    if (res.kind === "quota") {
+      entry.lastError = `${res.name}: ${res.message}`;
+      await deps.store.putLedger(runId, entry);
+      await deps.store.pause(date);
+      return { sent, paused: true, stoppedBy: "quota" };
+    }
+    if (res.kind === "throttled") return { sent, paused: false, stoppedBy: "throttled" };
+    entry.attempts += 1;
+    entry.lastError = `${res.name}: ${res.message}`;
+    if (entry.attempts >= MAX_ATTEMPTS) {
+      entry.state = "failed";
+      await deps.store.dequeue(runId, key);
+    } else {
+      entry.nextAttemptAt = deps.now() + BACKOFF_MS[entry.attempts - 1];
+    }
+    await deps.store.putLedger(runId, entry);
+  }
+  return { sent, paused: false, stoppedBy: "empty" };
+}
+
+export interface LiveStatus {
+  mode: "live";
+  confirmed: boolean;
+  confirmedAt: number | null;
+  /** Guests whose address is real (will use quota). */
+  sendableGuests: number;
+  quota: { date: string; used: number; limit: number; left: number; paused: boolean };
+  queued: number;
+  failed: { key: string; to: string; subject: string; error: string | null }[];
+  /** Ledger state per engine email id, for the outbox view. */
+  delivery: Record<number, { state: LedgerEntry["state"]; note: string | null }>;
+}
+
+export async function liveStatus(runId: string, roster: Roster, confirmedAt: number | null, deps: LiveDeps): Promise<LiveStatus> {
+  const date = utcDate(deps.now());
+  const [ledger, used, paused] = await Promise.all([
+    deps.store.getLedger(runId),
+    deps.store.quotaUsed(date),
+    deps.store.isPaused(date),
+  ]);
+  const entries = Object.values(ledger);
+  const delivery: LiveStatus["delivery"] = {};
+  for (const e of entries) delivery[e.engineId] = { state: e.state, note: e.lastError };
+  return {
+    mode: "live",
+    confirmed: confirmedAt !== null,
+    confirmedAt,
+    sendableGuests: roster.guests.filter((g) => !isTestAddress(g.email)).length,
+    quota: { date, used, limit: DAILY_LIMIT, left: Math.max(0, DAILY_LIMIT - used), paused: paused || used >= DAILY_LIMIT },
+    queued: entries.filter((e) => e.state === "queued").length,
+    failed: entries.filter((e) => e.state === "failed").map((e) => ({ key: e.key, to: e.to, subject: e.subject, error: e.lastError })),
+    delivery,
+  };
+}
