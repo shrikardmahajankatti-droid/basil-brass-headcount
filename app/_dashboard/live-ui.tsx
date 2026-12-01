@@ -1,7 +1,7 @@
 "use client";
 
 /** Live-mode-only UI: mode pill, quota meter, unread badge, replies feed, guest sidebar with approvals. */
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import type { EventState } from "@/app/_dashboard/checks";
 import type { LiveStatus } from "@/lib/mail/live";
 import type { Action, InboundReply } from "@/lib/mail/live-store";
@@ -49,7 +49,7 @@ export function UnreadBadge({ count, onClick }: { count: number; onClick: () => 
     <button
       type="button"
       onClick={onClick}
-      aria-label={`${count} unread ${count === 1 ? "reply" : "replies"}`}
+      aria-label={`Replies ${count}: ${count} unread`}
       className="relative rounded-md border border-stone-300 px-3 py-1.5 text-sm text-stone-700 hover:bg-stone-50"
     >
       Replies
@@ -113,17 +113,21 @@ export function RepliesFeed(props: {
   );
 }
 
-interface ThreadItem {
+export interface ThreadItem {
   key: string;
   at: number;
   direction: "sent" | "received";
+  /** Email kind for sent items (invite, reminder, …); "reply" for received. */
+  kind: string;
+  /** Live: the delivery status chip for sent items. */
+  status?: string;
   subject: string;
   body: string;
   note: string;
   debug?: Record<string, string>;
 }
 
-function threadFor(state: EventState, guestId: string): ThreadItem[] {
+export function threadFor(state: EventState, guestId: string): ThreadItem[] {
   const live = state.live;
   const t0 = live?.confirmedAt ?? 0;
   const sent: ThreadItem[] = state.outbox
@@ -134,6 +138,8 @@ function threadFor(state: EventState, guestId: string): ThreadItem[] {
         key: `s${e.id}`,
         at: d?.sentAt ?? t0 + e.minute * 60_000,
         direction: "sent" as const,
+        kind: e.kind,
+        ...(live ? { status: d?.status ?? "queued" } : {}),
         subject: d?.subject ?? e.subject,
         body: d?.body ?? e.body,
         note: live ? (d ? d.status : "not sent yet") : `minute ${e.minute}`,
@@ -157,6 +163,7 @@ function threadFor(state: EventState, guestId: string): ThreadItem[] {
       key: `r${r.id}`,
       at: Date.parse(r.received_at),
       direction: "received" as const,
+      kind: "reply",
       subject: r.subject,
       body: r.text,
       note: r.from,
@@ -169,100 +176,26 @@ function threadFor(state: EventState, guestId: string): ThreadItem[] {
         Status: r.unread ? "unread" : "read",
       },
     }));
-  return [...sent, ...received].sort((a, b) => a.at - b.at);
-}
-
-export function GuestSidebar(props: {
-  state: EventState;
-  guestId: string;
-  onClose: () => void;
-  onDecide: (actionId: string, d: Decision) => Promise<string | null>;
-}) {
-  const closeRef = useRef<HTMLButtonElement>(null);
-  const { state, guestId, onClose } = props;
-  const g = state.guests.find((x) => x.id === guestId);
-  useEffect(() => {
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  if (!g) return null;
-  const actions = (state.live?.actions ?? []).filter((a) => a.guestId === guestId && a.state === "pending");
-  const thread = threadFor(state, guestId);
-  return (
-    <aside
-      data-testid="sidebar"
-      role="dialog"
-      aria-label={`${g.name} (${g.id})`}
-      className="fixed inset-y-0 right-0 z-40 flex w-full flex-col border-l border-stone-200 bg-white shadow-xl sm:w-[30rem]"
-    >
-      <div className="flex items-start gap-3 border-b border-stone-200 p-4">
-        <div className="min-w-0">
-          <div className="font-mono text-xs text-stone-500">{g.id}</div>
-          <h2 className="truncate text-lg font-semibold">
-            {g.name} {g.vip && <span className="text-xs font-semibold text-[#8a6831]">★ VIP</span>}
-          </h2>
-          <div className="text-xs text-stone-500">{g.email}</div>
-          <div data-testid="sidebar-status" className="mt-1 text-sm">
-            Status <b>{g.status}</b> · party {g.party}
-            {g.dietary.length > 0 && <> · {g.dietary.join(", ")}</>}
-          </div>
-        </div>
-        <button ref={closeRef} type="button" data-testid="sidebar-close" onClick={onClose} aria-label="Close" className="ml-auto rounded-md px-2 py-1 text-stone-500 hover:bg-stone-100">
-          ✕
-        </button>
-      </div>
-      <div className="flex-1 space-y-4 overflow-y-auto p-4">
-        {actions.length > 0 && (
-          <section aria-label="Pending approvals" className="space-y-3">
-            {actions.map((a) => (
-              <ActionCard key={a.actionId} action={a} onDecide={props.onDecide} />
-            ))}
-          </section>
-        )}
-        <section aria-label="Thread">
-          <h3 className={`${sectionTitle} mb-2`}>Thread</h3>
-          <ol data-testid="thread" className="space-y-2">
-            {thread.map((t) => (
-              <li
-                key={t.key}
-                data-testid="thread-item"
-                data-direction={t.direction}
-                className={`rounded-lg p-3 text-sm ${t.direction === "received" ? "mr-6 bg-sky-50 ring-1 ring-sky-100" : "ml-6 bg-stone-50 ring-1 ring-stone-200"}`}
-              >
-                <div className="flex gap-2 text-xs text-stone-500">
-                  <span className="font-semibold">{t.direction === "received" ? "Guest" : "Basil & Brass"}</span>
-                  <span className="truncate">{t.note}</span>
-                  <span className="ml-auto shrink-0">{state.live ? relativeTime(t.at) : ""}</span>
-                </div>
-                <div className="mt-1 font-medium text-stone-800">{t.subject}</div>
-                <p className="mt-1 whitespace-pre-wrap text-stone-700">{t.body}</p>
-                {t.debug && (
-                  <details data-testid="debug" className="mt-2 text-[11px] text-stone-500">
-                    <summary className="cursor-pointer">Debug</summary>
-                    <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-2 font-mono">
-                      {Object.entries(t.debug).map(([k, v]) => (
-                        <div key={k} className="contents">
-                          <dt className="text-stone-400">{k}</dt>
-                          <dd className="break-all">{v}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                  </details>
-                )}
-              </li>
-            ))}
-          </ol>
-        </section>
-      </div>
-    </aside>
-  );
+  // Demo runs have no inbound email: their replies are the engine's reply log (minute-based, like the sent emails).
+  const demoReplies: ThreadItem[] = live
+    ? []
+    : (state.replies ?? [])
+        .filter((r) => r.guest_id === guestId)
+        .map((r) => ({
+          key: `d${r.seq}`,
+          at: t0 + r.at_minute * 60_000 + 0.5,
+          direction: "received" as const,
+          kind: "reply",
+          subject: `Reply (${r.intent})`,
+          body: r.text,
+          note: `minute ${r.at_minute}${r.outcome === "applied" ? "" : ` · ${r.outcome.replace("_", " ")}`}`,
+        }));
+  return [...sent, ...received, ...demoReplies].sort((a, b) => a.at - b.at);
 }
 
 const STATUSES = ["ATTENDING", "DECLINED", "STOPPED", "UNRESOLVED"];
 
-function ActionCard({ action, onDecide }: { action: Action; onDecide: (id: string, d: Decision) => Promise<string | null> }) {
+export function ActionCard({ action, onDecide }: { action: Action; onDecide: (id: string, d: Decision) => Promise<string | null> }) {
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

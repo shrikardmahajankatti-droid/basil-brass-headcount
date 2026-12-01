@@ -150,6 +150,8 @@ test("clicking a guest row opens the sidebar with the thread and the pending app
 test("clicking a feed item marks it read and clears it from the unread badge", async ({ page }) => {
   const { reads } = await mockLiveRun(page);
   await expect(page.getByTestId("unread-badge")).toHaveText("2");
+  // The replies feed now lives in the results panel's "Replies" tab.
+  await page.getByTestId("tab-replies").click();
   await page.getByTestId("feed-item").filter({ hasText: "Diya Sharma" }).click();
   await expect(page.getByTestId("unread-badge")).toHaveText("1");
   await expect(page.getByTestId("sidebar")).toContainText("Diya Sharma");
